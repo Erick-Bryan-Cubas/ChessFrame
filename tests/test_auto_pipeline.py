@@ -1,0 +1,372 @@
+from pathlib import Path
+import sys
+import types
+import pytest
+import chess
+import numpy as np
+
+from video2pgn.detector import (
+    PieceDetector,
+    detections_to_matrix,
+    extract_board_bbox,
+    flip_matrix,
+    normalize_piece_label,
+)
+from video2pgn.cli import build_parser, resolve_output_path
+from video2pgn.move_tracker import (
+    MoveTracker,
+    board_to_matrix,
+    group_nearby_game_variations,
+)
+from video2pgn.pgn_exporter import (
+    append_pgn_comment,
+    export_games_pgn,
+    format_timestamp,
+    has_pgn_comment,
+    sanitize_pgn_text,
+)
+from video2pgn.transcriber import (
+    TranscriptSegment,
+    parse_subtitle_file,
+    transcribe_video_audio,
+)
+
+
+def test_cli_defaults_to_portuguese_and_gpu() -> None:
+    args = build_parser().parse_args(["video.mp4"])
+
+    assert args.language == "pt"
+    assert args.whisper_device == "cuda"
+    assert args.whisper_compute == "float16"
+    assert args.end is None
+    assert args.output is None
+    assert args.output_dir == Path("pgn")
+    assert args.motion_threshold == 0.5
+    assert args.max_plies == 3
+    assert args.variation_gap == 30.0
+
+
+def test_cli_accepts_output_directory() -> None:
+    args = build_parser().parse_args(["D:/videos/game.mp4", "--output-dir", "D:/pgn"])
+
+    assert args.source == "D:/videos/game.mp4"
+    assert args.output_dir == Path("D:/pgn")
+
+
+def test_output_path_defaults_to_directory_and_respects_explicit_file() -> None:
+    assert resolve_output_path("game") == Path("pgn/game.pgn")
+    assert resolve_output_path("game", output_dir=Path("custom")) == Path(
+        "custom/game.pgn"
+    )
+    assert resolve_output_path(
+        "game", output_pgn=Path("chosen/game.pgn"), output_dir=Path("custom")
+    ) == Path("chosen/game.pgn")
+
+
+def test_cli_rejects_cpu_whisper_device() -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["video.mp4", "--whisper-device", "cpu"])
+
+
+def test_transcriber_rejects_cpu_device_before_decoding() -> None:
+    with pytest.raises(ValueError, match="exclusivamente device='cuda'"):
+        transcribe_video_audio(Path("unused.mp4"), device="cpu")
+
+
+def _matrix_after(sans: list[str], flipped: bool = False) -> list[list[str]]:
+    board = chess.Board()
+    for san in sans:
+        board.push_san(san)
+    mat = board_to_matrix(board)
+    return flip_matrix(mat) if flipped else mat
+
+
+def test_auto_orientation_white_and_black_multi_game_with_comments(tmp_path: Path) -> None:
+    tracker = MoveTracker(debounce_frames=1, max_mismatches=1, orientation="auto")
+
+    tracker.step(_matrix_after([], flipped=False), 5.0, format_timestamp)
+    tracker.step(_matrix_after(["e4"], flipped=False), 10.0, format_timestamp)
+    tracker.step(_matrix_after(["e4", "e5"], flipped=False), 18.0, format_timestamp)
+
+    # Partida 2 bem depois (minuto 03:00 = 180s)
+    tracker.step(_matrix_after([], flipped=True), 180.0, format_timestamp)
+    tracker.step(_matrix_after(["d4", "Nf6"], flipped=True), 190.0, format_timestamp)
+
+    segments = [
+        TranscriptSegment(5.0, 8.0, "Começando a primeira partida de brancas."),
+        TranscriptSegment(9.0, 14.0, "Jogamos e4 para controlar o centro {ideia chave}."),
+        TranscriptSegment(18.0, 23.0, "Ele respondeu e5 simetricamente."),
+        # Conversa de lobby muito depois do fim da partida 1 (deve ser ignorada pela cauda)
+        TranscriptSegment(120.0, 125.0, "Esperando o próximo oponente no lobby."),
+        TranscriptSegment(190.0, 196.0, "Na segunda partida temos d4 e Cf6."),
+    ]
+
+    out = export_games_pgn(
+        tracker.games,
+        tmp_path / "sleeprun.pgn",
+        event_name="Sleeprun",
+        transcript_segments=segments,
+        comment_offset_sec=1.5,
+        max_tail_sec=30.0,
+    )
+    content = out.read_text(encoding="utf-8")
+    assert '[Round "1"]' in content
+    assert '[Round "2"]' in content
+    assert "Começando a primeira partida de brancas." in content
+    assert "Jogamos e4 para controlar o centro (ideia chave)." in content
+    assert "Ele respondeu e5 simetricamente." in content
+    assert "Esperando o próximo oponente no lobby." not in content
+    assert "Na segunda partida temos d4 e Cf6." in content
+
+
+def test_parse_vtt_deduplicates_rolling_youtube_captions(tmp_path: Path) -> None:
+    vtt_file = tmp_path / "aula.pt.vtt"
+    vtt_file.write_text(
+        """WEBVTT
+
+00:00:05.000 --> 00:00:08.000
+<c>Aqui jogamos</c> e4
+
+00:00:08.000 --> 00:00:11.000
+Aqui jogamos e4 para dominar o centro
+
+00:00:11.000 --> 00:00:14.500
+dominar o centro e desenvolver o bispo
+""",
+        encoding="utf-8",
+    )
+
+    segs = parse_subtitle_file(vtt_file)
+    assert len(segs) == 3
+    assert segs[0].text == "Aqui jogamos e4"
+    assert segs[1].text == "para dominar o centro"
+    assert segs[2].text == "e desenvolver o bispo"
+
+
+def test_two_ply_recovery_with_noise() -> None:
+    tracker = MoveTracker(debounce_frames=1, max_mismatches=2, max_plies=2)
+    tracker.step(_matrix_after([]), 1.0, format_timestamp)
+
+    noisy = _matrix_after(["e4", "c5"])
+    noisy[7][0] = "."
+
+    evs = tracker.step(noisy, 6.0, format_timestamp)
+    assert [e.san for e in evs] == ["e4", "c5"]
+
+
+def test_three_ply_recovery() -> None:
+    sans = [
+        "e4", "e5", "Nc3", "Nf6", "f4", "d6", "fxe5", "d5",
+        "Qf3", "Nxe4", "d3", "f5",
+    ]
+    tracker = MoveTracker(debounce_frames=1, max_mismatches=2, max_plies=3)
+    tracker.step(_matrix_after([]), 1.0, format_timestamp)
+    for index in range(len(sans)):
+        tracker.step(_matrix_after(sans[: index + 1]), index + 2.0, format_timestamp)
+
+    events = tracker.step(
+        _matrix_after(sans + ["g3", "Nxc3", "bxc3"]), 20.0, format_timestamp
+    )
+
+    assert [event.san for event in events] == ["g3", "Nxc3", "bxc3"]
+
+
+def test_variation_backtrack_creates_pgn_variation(tmp_path: Path) -> None:
+    tracker = MoveTracker(debounce_frames=1, max_mismatches=1, allow_variations=True)
+    tracker.step(_matrix_after([]), 1.0, format_timestamp)
+    tracker.step(_matrix_after(["e4"]), 5.0, format_timestamp)
+    tracker.step(_matrix_after(["e4", "c5"]), 10.0, format_timestamp)
+
+    back = tracker.step(_matrix_after(["e4"]), 18.0, format_timestamp)
+    assert len(back) == 1 and back[0].kind == "variation_backtrack"
+
+    alt = tracker.step(_matrix_after(["e4", "e5"]), 22.0, format_timestamp)
+    assert [e.san for e in alt] == ["e5"]
+
+    out = export_games_pgn(tracker.games, tmp_path / "lesson.pgn", event_name="Lesson")
+    content = out.read_text(encoding="utf-8")
+    assert "c5" in content and "( 1... e5" in content
+
+
+def test_group_nearby_variations_and_deduplicate_replays() -> None:
+    def tracked_game(sans: list[str], start: float) -> MoveTracker:
+        tracker = MoveTracker(debounce_frames=1, max_mismatches=1)
+        tracker.step(_matrix_after([]), start, format_timestamp)
+        for index in range(len(sans)):
+            tracker.step(_matrix_after(sans[: index + 1]), start + index + 1, format_timestamp)
+        return tracker
+
+    original = tracked_game(["e4", "e5", "Nf3"], 0).games[0]
+    alternative = tracked_game(["e4", "e5", "Nc3"], 10).games[0]
+    replay = tracked_game(["e4", "e5", "Nf3"], 20).games[0]
+
+    distant_game = tracked_game(["e4", "e5", "d4"], 100).games[0]
+    grouped = group_nearby_game_variations(
+        [original, alternative, replay, distant_game]
+    )
+
+    assert grouped == [original, distant_game]
+    after_e5 = original.pgn_game.variation(chess.Move.from_uci("e2e4")).variation(
+        chess.Move.from_uci("e7e5")
+    )
+    assert {move.uci() for move in after_e5.variations} == {"g1f3", "b1c3"}
+    assert original.move_count == 4
+    assert len(original.move_timeline) == 7
+
+
+def test_extract_board_bbox_ignores_tiny_false_boards() -> None:
+    boxes = np.array(
+        [
+            [227, 214, 408, 391],
+            [145, 70, 1085, 1010],
+        ],
+        dtype=np.float32,
+    )
+    class_ids = np.array([0, 0])
+    confs = np.array([0.92, 0.88], dtype=np.float32)
+    names = {0: "board"}
+
+    bbox = extract_board_bbox(boxes, class_ids, names, frame_w=1920, frame_h=1080, confidences=confs)
+    assert bbox == (145, 70, 940, 940)
+
+    only_tiny = extract_board_bbox(
+        boxes[:1], class_ids[:1], names, frame_w=1920, frame_h=1080, confidences=confs[:1]
+    )
+    assert only_tiny is None
+
+
+def test_chess_v2_comments_compatibility_and_sanitization() -> None:
+    class FakeChessV2Node:
+        def __init__(self) -> None:
+            self.comments: list[str] = []
+
+    class FakeChessV1Node:
+        def __init__(self) -> None:
+            self.comment: str = ""
+
+    assert sanitize_pgn_text("Oi {teste}; ok\nlinha") == "Oi (teste), ok linha"
+
+    v2 = FakeChessV2Node()
+    assert not has_pgn_comment(v2)
+    append_pgn_comment(v2, "[00:10]")
+    append_pgn_comment(v2, "Bom lance {forte}")
+    assert has_pgn_comment(v2)
+    assert v2.comments == ["[00:10] Bom lance (forte)"]
+
+    v1 = FakeChessV1Node()
+    assert not has_pgn_comment(v1)
+    append_pgn_comment(v1, "[00:10]")
+    append_pgn_comment(v1, "Bom lance {forte}")
+    assert has_pgn_comment(v1)
+    assert v1.comment == "[00:10] Bom lance (forte)"
+
+
+def test_detections_to_matrix_and_labels() -> None:
+    assert normalize_piece_label("white_king") == "K"
+    assert normalize_piece_label("black_pawn") == "p"
+    assert normalize_piece_label("board") is None
+
+    boxes = np.array([[10, 10, 90, 90]], dtype=np.float32)
+    class_ids = np.array([0])
+    names = {0: "black_rook"}
+    mat, count = detections_to_matrix(boxes, class_ids, names, 800, 800)
+    assert mat[0][0] == "r" and count == 1
+
+
+def test_piece_detector_requires_cuda(tmp_path: Path, monkeypatch) -> None:
+    model_path = tmp_path / "weights.pt"
+    model_path.touch()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    with pytest.raises(RuntimeError, match="GPU CUDA é obrigatória"):
+        PieceDetector(model_path)
+
+
+def test_pyav_decoder_does_not_pass_metadata_errors() -> None:
+    import sys
+    import types
+    from video2pgn.transcriber import _decode_audio_with_pyav
+
+    called_kwargs = {}
+
+    class FakeFrame:
+        def __init__(self, arr, pts):
+            self._arr = arr
+            self.pts = pts
+            self.time_base = 1.0
+
+        def to_ndarray(self):
+            return self._arr
+
+    class FakeResampler:
+        def __init__(self, format, layout, rate):
+            assert format == "s16" and layout == "mono" and rate == 16000
+
+        def resample(self, frame):
+            if frame is None:
+                return []
+            return [frame]
+
+    class FakeStream:
+        type = "audio"
+
+    class FakeContainer:
+        def __init__(self):
+            self.streams = [FakeStream()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def decode(self, stream):
+            yield FakeFrame(np.full((1, 16000), 16384, dtype=np.int16), pts=0)
+            yield FakeFrame(np.full((1, 16000), -16384, dtype=np.int16), pts=1)
+            yield FakeFrame(np.full((1, 16000), 8192, dtype=np.int16), pts=2)
+
+    def fake_open(path, mode="r"):
+        called_kwargs["mode"] = mode
+        return FakeContainer()
+
+    fake_av = types.ModuleType("av")
+    fake_av.open = fake_open
+    fake_av.AudioResampler = FakeResampler
+
+    old_av = sys.modules.get("av")
+    sys.modules["av"] = fake_av
+    try:
+        wf = _decode_audio_with_pyav(Path("dummy.mp4"), sample_rate=16000, start_sec=1.0, end_sec=2.0)
+        assert called_kwargs["mode"] == "r"
+        assert wf.dtype == np.float32
+        assert len(wf) == 16000
+        assert np.allclose(wf, -0.5, atol=1e-4)
+    finally:
+        if old_av is None:
+            sys.modules.pop("av", None)
+        else:
+            sys.modules["av"] = old_av
+
+
+def test_register_windows_cuda_dll_directories(tmp_path: Path, monkeypatch) -> None:
+    import video2pgn.transcriber as transcriber
+
+    site_packages = tmp_path / "site-packages"
+    cublas_bin = site_packages / "nvidia" / "cublas" / "bin"
+    cudnn_bin = site_packages / "nvidia" / "cudnn" / "bin"
+    cublas_bin.mkdir(parents=True)
+    cudnn_bin.mkdir(parents=True)
+
+    registered: list[str] = []
+    monkeypatch.setattr(transcriber.sys, "platform", "win32")
+    monkeypatch.setattr(transcriber.sys, "path", [str(site_packages)])
+    monkeypatch.setattr(transcriber.os, "add_dll_directory", lambda path: registered.append(path))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "Program Files"))
+    transcriber._CUDA_DLL_DIRECTORY_HANDLES.clear()
+
+    transcriber._register_windows_cuda_dll_directories()
+
+    assert set(registered) == {str(cublas_bin), str(cudnn_bin)}

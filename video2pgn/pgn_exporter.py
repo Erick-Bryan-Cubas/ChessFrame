@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .move_tracker import GameRecord
+    from .transcriber import TranscriptSegment
+
+
+def format_timestamp(seconds: float) -> str:
+    """Formata segundos em MM:SS ou HH:MM:SS."""
+    total = max(0, int(seconds))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def sanitize_pgn_text(text: str) -> str:
+    """Remove/substitui caracteres que quebram comentários PGN (como chaves '{' e '}')."""
+    safe = text.replace("{", "(").replace("}", ")").replace(";", ",")
+    return re.sub(r"\s+", " ", safe).strip()
+
+
+def has_pgn_comment(node: object) -> bool:
+    """Verifica se um nó PGN já possui comentário (compatível com python-chess 1.x e 2.x)."""
+    if hasattr(node, "comments"):
+        return bool(getattr(node, "comments"))
+    return bool(getattr(node, "comment", ""))
+
+
+def append_pgn_comment(node: object, text: str) -> None:
+    """
+    Anexa comentário a um Game ou ChildNode em um único bloco `{ ... }`,
+    compatível com python-chess 2.x (`node.comments`) e 1.x (`node.comment`).
+    """
+    clean_text = sanitize_pgn_text(text)
+    if not clean_text:
+        return
+
+    if hasattr(node, "comments"):
+        comments = getattr(node, "comments")
+        if isinstance(comments, list):
+            if not comments:
+                comments.append(clean_text)
+            elif clean_text not in comments[-1]:
+                comments[-1] = f"{comments[-1]} {clean_text}".strip()
+            return
+        if isinstance(comments, str):
+            if clean_text not in comments:
+                new_val = f"{comments} {clean_text}".strip() if comments else clean_text
+                setattr(node, "comments", new_val)
+            return
+        try:
+            current_list = list(comments)
+            if not current_list:
+                current_list.append(clean_text)
+            elif clean_text not in current_list[-1]:
+                current_list[-1] = f"{current_list[-1]} {clean_text}".strip()
+            setattr(node, "comments", current_list)
+            return
+        except Exception:
+            pass
+
+    if hasattr(node, "comment"):
+        existing = getattr(node, "comment") or ""
+        if clean_text in existing:
+            return
+        new_val = f"{existing} {clean_text}".strip() if existing else clean_text
+        setattr(node, "comment", new_val)
+
+
+def align_transcript_to_games(
+    games: list[GameRecord],
+    segments: list[TranscriptSegment],
+    comment_offset_sec: float = 1.5,
+    max_tail_sec: float = 45.0,
+) -> int:
+    """
+    Alinha segmentos transcritos aos nós (início de partida e lances) das partidas detectadas.
+
+    Cada segmento é associado ao último evento cujo timestamp ajustado
+    (`event_ts - comment_offset_sec`) ocorreu antes ou no ponto médio da fala,
+    limitando a janela após o último lance de cada partida em `max_tail_sec`.
+    Retorna a quantidade de nós que receberam comentário falado.
+    """
+    if not segments:
+        return 0
+
+    non_empty_games = [g for g in games if g.move_count > 0]
+    if not non_empty_games:
+        return 0
+
+    windows: list[tuple[float, float, object]] = []
+    for g_idx, record in enumerate(non_empty_games):
+        next_game_start = (
+            non_empty_games[g_idx + 1].start_timestamp_sec - comment_offset_sec
+            if g_idx + 1 < len(non_empty_games)
+            else None
+        )
+
+        anchors: list[tuple[float, object]] = [
+            (record.start_timestamp_sec, record.pgn_game)
+        ]
+        for node, ts in sorted(record.move_timeline, key=lambda item: item[1]):
+            anchors.append((ts, node))
+
+        for a_idx, (ts, node) in enumerate(anchors):
+            win_start = ts - comment_offset_sec
+            if a_idx + 1 < len(anchors):
+                win_end = anchors[a_idx + 1][0] - comment_offset_sec
+            else:
+                win_end = ts + max_tail_sec
+                if next_game_start is not None:
+                    win_end = min(win_end, next_game_start)
+
+            if win_end > win_start:
+                windows.append((win_start, win_end, node))
+
+    if not windows:
+        return 0
+
+    texts_by_node_id: dict[int, list[str]] = {}
+    node_by_id: dict[int, object] = {}
+
+    w_idx = 0
+    for seg in sorted(segments, key=lambda s: s.start):
+        mid = seg.midpoint
+        while w_idx < len(windows) and mid >= windows[w_idx][1]:
+            w_idx += 1
+        if w_idx >= len(windows):
+            break
+        win_start, win_end, node = windows[w_idx]
+        if win_start <= mid < win_end:
+            nid = id(node)
+            node_by_id[nid] = node
+            texts_by_node_id.setdefault(nid, []).append(seg.text)
+
+    annotated_nodes = 0
+    for nid, chunks in texts_by_node_id.items():
+        combined = sanitize_pgn_text(" ".join(chunks))
+        if combined:
+            append_pgn_comment(node_by_id[nid], combined)
+            annotated_nodes += 1
+
+    return annotated_nodes
+
+
+def export_games_pgn(
+    games: list[GameRecord],
+    output_path: Path,
+    event_name: str = "Video2PGN",
+    transcript_segments: list[TranscriptSegment] | None = None,
+    comment_offset_sec: float = 1.5,
+    max_tail_sec: float = 45.0,
+) -> Path:
+    """Exporta partidas (com variações, timestamps e comentários falados) em um único .pgn."""
+    non_empty_games = [g for g in games if g.move_count > 0]
+
+    for idx, record in enumerate(non_empty_games, start=1):
+        pgn_game = record.pgn_game
+        pgn_game.headers["Event"] = event_name
+        pgn_game.headers["Round"] = str(idx)
+        if not has_pgn_comment(pgn_game):
+            orient = "Pretas embaixo" if record.flipped else "Brancas embaixo"
+            append_pgn_comment(
+                pgn_game,
+                f"Início [{format_timestamp(record.start_timestamp_sec)}] | {orient}",
+            )
+
+    if transcript_segments:
+        align_transcript_to_games(
+            games=non_empty_games,
+            segments=transcript_segments,
+            comment_offset_sec=comment_offset_sec,
+            max_tail_sec=max_tail_sec,
+        )
+
+    blocks = [str(record.pgn_game).strip() for record in non_empty_games]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n\n".join(blocks) + ("\n" if blocks else "")
+    output_path.write_text(content, encoding="utf-8")
+    return output_path
