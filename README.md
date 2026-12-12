@@ -13,7 +13,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/python--chess-PGN-2E8B57?style=flat-square" alt="python-chess">
   <br><br>
-  <img src="https://img.shields.io/badge/faster--whisper-Speech%20Recognition-D97706?style=flat-square" alt="faster-whisper">
+  <img src="https://img.shields.io/badge/Qwen3--ASR-Speech%20Recognition-D97706?style=flat-square" alt="Qwen3-ASR">
   &nbsp;
   <img src="https://img.shields.io/badge/yt--dlp-Video%20Download-8A2BE2?style=flat-square" alt="yt-dlp">
 </p>
@@ -23,6 +23,11 @@
 A Python CLI that extracts chess moves from local videos or YouTube and exports them as PGN, including timestamps and transcribed commentary.
 
 Model inference and transcription require CUDA.
+
+Audio transcription uses Qwen3-ASR-0.6B with its ForcedAligner to keep spoken comments aligned to
+chess moves. The first run downloads both model weights. ASR and alignment inference use CUDA, with
+automatic language detection by default. Audio/video decoding and other data preparation may still
+use the CPU. Transcripts may still contain recognition errors.
 
 ## Installation and usage
 

@@ -7,13 +7,14 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 import numpy as np
 
 
-DEFAULT_LANGUAGE = "pt"
-DEFAULT_WHISPER_DEVICE = "cuda"
-DEFAULT_WHISPER_COMPUTE = "float16"
+DEFAULT_LANGUAGE: str | None = None
+DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B"
+DEFAULT_ASR_DEVICE = "cuda"
+DEFAULT_ASR_DTYPE = "float16"
+DEFAULT_FORCED_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
 
 _CUDA_DLL_DIRECTORY_HANDLES: dict[Path, object] = {}
 
@@ -328,36 +329,38 @@ def decode_audio_16k(
 
 def transcribe_video_audio(
     video_path: Path,
-    model_size: str = "base",
+    model_name: str = DEFAULT_ASR_MODEL,
     language: str | None = DEFAULT_LANGUAGE,
-    device: str = DEFAULT_WHISPER_DEVICE,
-    compute_type: str = DEFAULT_WHISPER_COMPUTE,
+    device: str = DEFAULT_ASR_DEVICE,
+    dtype: str = DEFAULT_ASR_DTYPE,
     start_sec: float = 0.0,
     end_sec: float | None = None,
+    video_title: str | None = None,
 ) -> list[TranscriptSegment]:
     """
-    Transcreve o áudio do vídeo localmente usando faster-whisper.
-    Decodifica o áudio diretamente em numpy float32 (16kHz) para evitar erros
-    de compatibilidade entre faster-whisper e versões recentes do PyAV.
+    Transcreve o áudio localmente com Qwen3-ASR e alinha os trechos no áudio.
     """
     if device != "cuda":
-        raise ValueError("A transcrição aceita exclusivamente device='cuda'; CPU e auto estão desativados.")
+        raise ValueError("A transcrição aceita exclusivamente device='cuda'.")
+    if dtype != "float16":
+        raise ValueError("Qwen3-ASR usa dtype='float16' para inferência CUDA.")
+
+    _register_windows_cuda_dll_directories()
 
     try:
-        from faster_whisper import WhisperModel
+        from qwen_asr import Qwen3ASRModel
     except ImportError as exc:
         raise RuntimeError(
-            "Dependência 'faster-whisper' não encontrada para extrair comentários. "
-            "Rode 'pip install faster-whisper' ou use --no-comments."
+            "Dependência 'qwen-asr' não encontrada para extrair comentários. "
+            "Instale as dependências do projeto ou use --no-comments."
         ) from exc
+    import torch
 
     lang_label = language or "auto"
     print(
-        f"Extraindo comentários do áudio com faster-whisper "
-        f"(modelo: {model_size} | idioma: {lang_label} | device: {device})..."
+        f"Extraindo comentários do áudio com Qwen3-ASR "
+        f"(modelo: {model_name} | idioma: {lang_label} | device: {device})..."
     )
-
-    _register_windows_cuda_dll_directories()
 
     waveform = decode_audio_16k(
         video_path=video_path,
@@ -369,57 +372,75 @@ def transcribe_video_audio(
         print("  Nenhum áudio encontrado no trecho selecionado.")
         return []
 
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+    language_name = language
+    if language is not None:
+        normalized_language = language.strip().casefold().replace("_", "-")
+        if normalized_language == "pt" or normalized_language.startswith("pt-"):
+            language_name = "Portuguese"
+        elif normalized_language == "en" or normalized_language.startswith("en-"):
+            language_name = "English"
 
-    segments_iter, info = model.transcribe(
-        waveform,
-        language=language,
-        vad_filter=True,
-        beam_size=1,
+    model = Qwen3ASRModel.from_pretrained(
+        model_name,
+        dtype=torch.float16,
+        device_map="cuda:0",
+        max_inference_batch_size=1,
+        max_new_tokens=2048,
+        forced_aligner=DEFAULT_FORCED_ALIGNER_MODEL,
+        forced_aligner_kwargs={
+            "dtype": torch.float16,
+            "device_map": "cuda:0",
+        },
     )
 
-    detected_lang = getattr(info, "language", None)
-    detected_prob = getattr(info, "language_probability", None)
+    transcriptions = model.transcribe(
+        audio=(waveform, 16000),
+        language=language_name,
+        return_time_stamps=True,
+    )
+
+    if not transcriptions:
+        return []
+
+    result = transcriptions[0]
+    detected_lang = getattr(result, "language", None)
     if detected_lang:
-        prob_str = f" ({detected_prob * 100:.0f}%)" if detected_prob is not None else ""
-        print(f"  Idioma detectado no áudio: {detected_lang}{prob_str}")
+        print(f"  Idioma reconhecido no áudio: {detected_lang}")
 
-    results: list[TranscriptSegment] = []
-    last_log = time.monotonic()
+    segments: list[TranscriptSegment] = []
+    transcript_text = getattr(result, "text", "").strip()
+    alignment = getattr(result, "time_stamps", None)
+    aligned_items = getattr(alignment, "items", None)
+    if transcript_text and not aligned_items:
+        raise RuntimeError(
+            "Qwen3-ASR não retornou timestamps. "
+            "Verifique se o ForcedAligner está disponível."
+        )
 
-    for seg in segments_iter:
-        text = re.sub(r"\s+", " ", seg.text).strip()
+    for item in aligned_items or []:
+        text = re.sub(r"\s+", " ", item.text).strip()
         if not text:
             continue
-        abs_start = float(seg.start) + start_sec
-        abs_end = float(seg.end) + start_sec
-        results.append(TranscriptSegment(start=abs_start, end=abs_end, text=text))
+        abs_start = float(item.start_time) + start_sec
+        abs_end = float(item.end_time) + start_sec
+        segments.append(TranscriptSegment(start=abs_start, end=abs_end, text=text))
 
-        now = time.monotonic()
-        if now - last_log >= 5.0:
-            mins = int(abs_end) // 60
-            secs = int(abs_end) % 60
-            print(
-                f"  Transcrição em andamento: [{mins:02d}:{secs:02d}] "
-                f"({len(results)} trechos extraídos)"
-            )
-            last_log = now
-
-    print(f"Transcrição concluída: {len(results)} trechos de fala extraídos.")
-    return results
+    print(f"Transcrição concluída: {len(segments)} trechos alinhados.")
+    return segments
 
 
 def extract_transcript(
     video_path: Path,
     subtitle_path: Path | None = None,
-    whisper_model: str = "base",
+    asr_model: str = DEFAULT_ASR_MODEL,
     language: str | None = DEFAULT_LANGUAGE,
-    device: str = DEFAULT_WHISPER_DEVICE,
-    compute_type: str = DEFAULT_WHISPER_COMPUTE,
+    device: str = DEFAULT_ASR_DEVICE,
+    dtype: str = DEFAULT_ASR_DTYPE,
     start_sec: float = 0.0,
     end_sec: float | None = None,
+    video_title: str | None = None,
 ) -> list[TranscriptSegment]:
-    """Obtém a transcrição via legenda (.vtt/.srt) se disponível, ou via faster-whisper."""
+    """Obtém a transcrição via legenda (.vtt/.srt) ou Qwen3-ASR."""
     if device != "cuda":
         raise ValueError("A transcrição aceita exclusivamente device='cuda'; CPU e auto estão desativados.")
 
@@ -436,10 +457,11 @@ def extract_transcript(
 
     return transcribe_video_audio(
         video_path=video_path,
-        model_size=whisper_model,
+        model_name=asr_model,
         language=language,
         device=device,
-        compute_type=compute_type,
+        dtype=dtype,
         start_sec=start_sec,
         end_sec=end_sec,
+        video_title=video_title,
     )

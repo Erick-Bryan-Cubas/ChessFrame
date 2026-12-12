@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 from pathlib import Path
 import time
 import chess
@@ -13,8 +14,9 @@ from .move_tracker import MoveTracker, group_nearby_game_variations
 from .pgn_exporter import export_games_pgn, format_timestamp
 from .transcriber import (
     DEFAULT_LANGUAGE,
-    DEFAULT_WHISPER_COMPUTE,
-    DEFAULT_WHISPER_DEVICE,
+    DEFAULT_ASR_DEVICE,
+    DEFAULT_ASR_DTYPE,
+    DEFAULT_ASR_MODEL,
     TranscriptSegment,
     extract_transcript,
 )
@@ -79,10 +81,10 @@ def process_video(
     auto_download: bool = True,
     extract_comments: bool = True,
     subtitles_path: Path | None = None,
-    whisper_model: str = "base",
+    asr_model: str = DEFAULT_ASR_MODEL,
     language: str | None = DEFAULT_LANGUAGE,
-    whisper_device: str = DEFAULT_WHISPER_DEVICE,
-    whisper_compute: str = DEFAULT_WHISPER_COMPUTE,
+    asr_device: str = DEFAULT_ASR_DEVICE,
+    asr_dtype: str = DEFAULT_ASR_DTYPE,
     comment_offset: float = 1.5,
     max_comment_tail: float = 45.0,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
@@ -267,7 +269,19 @@ def process_video(
     finally:
         cap.release()
 
-    # 5. Extração automática de comentários (legenda ou faster-whisper)
+    # YOLO is no longer needed; release its GPU allocations before loading both
+    # Qwen models, especially important on GPUs with limited VRAM.
+    del detector
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+    # 5. Extração automática de comentários (legenda ou Qwen3-ASR)
     tracker.games = group_nearby_game_variations(
         tracker.games, max_gap_sec=variation_gap
     )
@@ -281,12 +295,13 @@ def process_video(
             transcript_segments = extract_transcript(
                 video_path=video_path,
                 subtitle_path=effective_subtitles,
-                whisper_model=whisper_model,
+                asr_model=asr_model,
                 language=language,
-                device=whisper_device,
-                compute_type=whisper_compute,
+                device=asr_device,
+                dtype=asr_dtype,
                 start_sec=start_sec,
                 end_sec=effective_end,
+                video_title=event_title,
             )
         except KeyboardInterrupt:
             print(
@@ -327,7 +342,7 @@ def resolve_output_path(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video2pgn",
-        description="CLI automática com YOLO + Whisper para extrair PGN com comentários de vídeos de xadrez 2D.",
+        description="CLI automática com YOLO + Qwen3-ASR para extrair PGN com comentários de vídeos de xadrez 2D.",
     )
     parser.add_argument(
         "source",
@@ -367,32 +382,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--subtitles",
         type=Path,
         default=None,
-        help="Opcional: arquivo de legenda .vtt/.srt para extrair comentários sem rodar Whisper.",
+        help="Opcional: arquivo de legenda .vtt/.srt para extrair comentários sem rodar Qwen3-ASR.",
     )
     parser.add_argument(
+        "--asr-model",
         "--whisper-model",
+        dest="asr_model",
         type=str,
-        default="base",
-        help="Modelo faster-whisper (tiny, base, small, medium). Padrão: base.",
+        default=DEFAULT_ASR_MODEL,
+        help=f"Checkpoint Qwen3-ASR (padrão: {DEFAULT_ASR_MODEL}).",
     )
     parser.add_argument(
         "--language",
         type=str,
         default=DEFAULT_LANGUAGE,
-        help=f"Idioma do áudio/legenda (ex.: pt, en). Padrão: {DEFAULT_LANGUAGE}.",
+        help="Idioma do áudio/legenda (ex.: pt, en). Padrão: detecção automática.",
     )
     parser.add_argument(
+        "--asr-device",
         "--whisper-device",
+        dest="asr_device",
         type=str,
         choices=("cuda",),
-        default=DEFAULT_WHISPER_DEVICE,
-        help="Dispositivo do Whisper. Apenas cuda é permitido.",
+        default=DEFAULT_ASR_DEVICE,
+        help="Dispositivo de inferência. Apenas cuda é permitido.",
     )
     parser.add_argument(
+        "--asr-dtype",
         "--whisper-compute",
+        dest="asr_dtype",
         type=str,
-        default=DEFAULT_WHISPER_COMPUTE,
-        help=f"Tipo de precisão do Whisper (int8, float16, float32). Padrão: {DEFAULT_WHISPER_COMPUTE}.",
+        choices=("float16",),
+        default=DEFAULT_ASR_DTYPE,
+        help="Precisão usada pelo modelo ASR (float16).",
     )
     parser.add_argument(
         "--comment-offset",
@@ -523,10 +545,10 @@ def main(argv: list[str] | None = None) -> None:
         auto_download=not args.no_auto_download,
         extract_comments=not args.no_comments,
         subtitles_path=args.subtitles,
-        whisper_model=args.whisper_model,
+        asr_model=args.asr_model,
         language=args.language,
-        whisper_device=args.whisper_device,
-        whisper_compute=args.whisper_compute,
+        asr_device=args.asr_device,
+        asr_dtype=args.asr_dtype,
         comment_offset=args.comment_offset,
         max_comment_tail=args.max_comment_tail,
         output_dir=args.output_dir,

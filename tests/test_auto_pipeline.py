@@ -32,12 +32,13 @@ from video2pgn.transcriber import (
 )
 
 
-def test_cli_defaults_to_portuguese_and_gpu() -> None:
+def test_cli_defaults_to_automatic_language_and_gpu() -> None:
     args = build_parser().parse_args(["video.mp4"])
 
-    assert args.language == "pt"
-    assert args.whisper_device == "cuda"
-    assert args.whisper_compute == "float16"
+    assert args.language is None
+    assert args.asr_model == "Qwen/Qwen3-ASR-0.6B"
+    assert args.asr_device == "cuda"
+    assert args.asr_dtype == "float16"
     assert args.end is None
     assert args.output is None
     assert args.output_dir == Path("pgn")
@@ -63,14 +64,80 @@ def test_output_path_defaults_to_directory_and_respects_explicit_file() -> None:
     ) == Path("chosen/game.pgn")
 
 
-def test_cli_rejects_cpu_whisper_device() -> None:
+def test_cli_rejects_cpu_asr_device() -> None:
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["video.mp4", "--whisper-device", "cpu"])
+        build_parser().parse_args(["video.mp4", "--asr-device", "cpu"])
 
 
 def test_transcriber_rejects_cpu_device_before_decoding() -> None:
     with pytest.raises(ValueError, match="exclusivamente device='cuda'"):
         transcribe_video_audio(Path("unused.mp4"), device="cpu")
+
+
+def test_qwen_transcriber_uses_forced_alignment_and_absolute_timestamps(monkeypatch) -> None:
+    import video2pgn.transcriber as transcriber
+
+    captured: dict[str, object] = {}
+
+    class FakeQwen3ASRModel:
+        @classmethod
+        def from_pretrained(cls, model_name: str, **kwargs):
+            captured["model_name"] = model_name
+            captured["model_kwargs"] = kwargs
+            return cls()
+
+        def transcribe(self, **kwargs):
+            captured["transcribe_kwargs"] = kwargs
+            aligned_word = types.SimpleNamespace(
+                start_time=0.25,
+                end_time=0.8,
+                text="Tenho",
+            )
+            timestamps = types.SimpleNamespace(items=[aligned_word])
+            result = types.SimpleNamespace(
+                language="Portuguese",
+                text="Tenho",
+                time_stamps=timestamps,
+            )
+            return [result]
+
+    def fake_decode_audio(**kwargs) -> np.ndarray:
+        assert kwargs["sample_rate"] == 16000
+        return np.zeros(16000, dtype=np.float32)
+
+    fake_qwen_asr = types.ModuleType("qwen_asr")
+    fake_qwen_asr.Qwen3ASRModel = FakeQwen3ASRModel
+    monkeypatch.setitem(sys.modules, "qwen_asr", fake_qwen_asr)
+    monkeypatch.setattr(transcriber, "_register_windows_cuda_dll_directories", lambda: None)
+    monkeypatch.setattr(transcriber, "decode_audio_16k", fake_decode_audio)
+
+    segments = transcribe_video_audio(
+        Path("video-id.mp4"),
+        start_sec=10.0,
+        video_title="Campeonato Aberto",
+    )
+
+    import torch
+
+    model_kwargs = captured["model_kwargs"]
+    assert isinstance(model_kwargs, dict)
+    assert captured["model_name"] == "Qwen/Qwen3-ASR-0.6B"
+    assert model_kwargs["dtype"] is torch.float16
+    assert model_kwargs["device_map"] == "cuda:0"
+    assert model_kwargs["max_inference_batch_size"] == 1
+    assert model_kwargs["max_new_tokens"] == 2048
+    assert model_kwargs["forced_aligner"] == "Qwen/Qwen3-ForcedAligner-0.6B"
+    assert model_kwargs["forced_aligner_kwargs"] == {
+        "dtype": torch.float16,
+        "device_map": "cuda:0",
+    }
+
+    transcribe_kwargs = captured["transcribe_kwargs"]
+    assert isinstance(transcribe_kwargs, dict)
+    assert transcribe_kwargs["language"] is None
+    assert transcribe_kwargs["return_time_stamps"] is True
+    assert "context" not in transcribe_kwargs
+    assert segments == [TranscriptSegment(10.25, 10.8, "Tenho")]
 
 
 def _matrix_after(sans: list[str], flipped: bool = False) -> list[list[str]]:
