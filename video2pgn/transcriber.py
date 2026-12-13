@@ -2,21 +2,35 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import logging
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import numpy as np
+from alive_progress import alive_bar
 
 
 DEFAULT_LANGUAGE: str | None = None
 DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B"
+DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 DEFAULT_ASR_DEVICE = "cuda"
 DEFAULT_ASR_DTYPE = "float16"
 DEFAULT_FORCED_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
 
 _CUDA_DLL_DIRECTORY_HANDLES: dict[Path, object] = {}
+
+
+def _prepare_huggingface_cache(repo_id: str) -> None:
+    """Faz a detecção de symlinks antes dos downloads paralelos no Windows."""
+    if sys.platform != "win32" or Path(repo_id).exists():
+        return
+    from huggingface_hub import constants
+    from huggingface_hub.file_download import are_symlinks_supported
+
+    storage = Path(constants.HF_HUB_CACHE) / ("models--" + repo_id.replace("/", "--"))
+    are_symlinks_supported(storage)
 
 
 def _register_windows_cuda_dll_directories() -> None:
@@ -59,6 +73,34 @@ class TranscriptSegment:
     @property
     def midpoint(self) -> float:
         return (self.start + self.end) * 0.5
+
+
+class TranscriptionInterrupted(KeyboardInterrupt):
+    """Interrupção que preserva os trechos já transcritos."""
+
+    def __init__(self, segments: list[TranscriptSegment]) -> None:
+        super().__init__()
+        self.segments = list(segments)
+
+
+def save_transcript_srt(segments: list[TranscriptSegment], path: Path) -> Path:
+    """Salva a transcrição completa, inclusive trechos sem lance associado."""
+    def timestamp(seconds: float) -> str:
+        ms = max(0, round(seconds * 1000))
+        hours, ms = divmod(ms, 3_600_000)
+        minutes, ms = divmod(ms, 60_000)
+        seconds, ms = divmod(ms, 1000)
+        return f"{hours:02}:{minutes:02}:{seconds:02},{ms:03}"
+
+    entries = []
+    for index, segment in enumerate(segments, 1):
+        end = max(segment.end, segment.start + 0.001)
+        entries.append(
+            f"{index}\n{timestamp(segment.start)} --> {timestamp(end)}\n{segment.text}\n"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(entries), encoding="utf-8")
+    return path
 
 
 _TIME_RE = re.compile(
@@ -349,6 +391,11 @@ def transcribe_video_audio(
 
     try:
         from qwen_asr import Qwen3ASRModel
+        from qwen_asr.inference.utils import (
+            MAX_FORCE_ALIGN_INPUT_SECONDS,
+            SAMPLE_RATE,
+            split_audio_into_chunks,
+        )
     except ImportError as exc:
         raise RuntimeError(
             "Dependência 'qwen-asr' não encontrada para extrair comentários. "
@@ -356,11 +403,8 @@ def transcribe_video_audio(
         ) from exc
     import torch
 
-    lang_label = language or "auto"
-    print(
-        f"Extraindo comentários do áudio com Qwen3-ASR "
-        f"(modelo: {model_name} | idioma: {lang_label} | device: {device})..."
-    )
+    _prepare_huggingface_cache(model_name)
+    _prepare_huggingface_cache(DEFAULT_FORCED_ALIGNER_MODEL)
 
     waveform = decode_audio_16k(
         video_path=video_path,
@@ -369,7 +413,6 @@ def transcribe_video_audio(
         sample_rate=16000,
     )
     if waveform.size == 0:
-        print("  Nenhum áudio encontrado no trecho selecionado.")
         return []
 
     language_name = language
@@ -380,52 +423,122 @@ def transcribe_video_audio(
         elif normalized_language == "en" or normalized_language.startswith("en-"):
             language_name = "English"
 
-    model = Qwen3ASRModel.from_pretrained(
-        model_name,
-        dtype=torch.float16,
-        device_map="cuda:0",
-        max_inference_batch_size=1,
-        max_new_tokens=2048,
-        forced_aligner=DEFAULT_FORCED_ALIGNER_MODEL,
-        forced_aligner_kwargs={
-            "dtype": torch.float16,
-            "device_map": "cuda:0",
-        },
+    audio_chunks = split_audio_into_chunks(
+        waveform,
+        sr=SAMPLE_RATE,
+        max_chunk_sec=MAX_FORCE_ALIGN_INPUT_SECONDS,
     )
-
-    transcriptions = model.transcribe(
-        audio=(waveform, 16000),
-        language=language_name,
-        return_time_stamps=True,
-    )
-
-    if not transcriptions:
-        return []
-
-    result = transcriptions[0]
-    detected_lang = getattr(result, "language", None)
-    if detected_lang:
-        print(f"  Idioma reconhecido no áudio: {detected_lang}")
-
     segments: list[TranscriptSegment] = []
-    transcript_text = getattr(result, "text", "").strip()
-    alignment = getattr(result, "time_stamps", None)
-    aligned_items = getattr(alignment, "items", None)
-    if transcript_text and not aligned_items:
-        raise RuntimeError(
-            "Qwen3-ASR não retornou timestamps. "
-            "Verifique se o ForcedAligner está disponível."
+    transformers_logger = logging.getLogger("transformers")
+    previous_transformers_level = transformers_logger.level
+    transformers_logger.setLevel(logging.ERROR)
+    try:
+        with alive_bar(
+            len(audio_chunks),
+            title="Transcrevendo comentários",
+            enrich_print=False,
+        ) as asr_progress:
+            model = Qwen3ASRModel.from_pretrained(
+                model_name,
+                dtype=torch.float16,
+                device_map="cuda:0",
+                max_inference_batch_size=1,
+                max_new_tokens=2048,
+                forced_aligner=DEFAULT_FORCED_ALIGNER_MODEL,
+                forced_aligner_kwargs={
+                    "dtype": torch.float16,
+                    "device_map": "cuda:0",
+                },
+            )
+
+            for audio_chunk, offset_sec in audio_chunks:
+                transcriptions = model.transcribe(
+                    audio=(audio_chunk, SAMPLE_RATE),
+                    language=language_name,
+                    return_time_stamps=True,
+                )
+                if transcriptions:
+                    result = transcriptions[0]
+                    transcript_text = getattr(result, "text", "").strip()
+                    alignment = getattr(result, "time_stamps", None)
+                    aligned_items = getattr(alignment, "items", None)
+                    if transcript_text and not aligned_items:
+                        raise RuntimeError(
+                            "Qwen3-ASR não retornou timestamps. "
+                            "Verifique se o ForcedAligner está disponível."
+                        )
+
+                    for item in aligned_items or []:
+                        text = re.sub(r"\s+", " ", item.text).strip()
+                        if not text:
+                            continue
+                        abs_start = float(item.start_time) + start_sec + offset_sec
+                        abs_end = float(item.end_time) + start_sec + offset_sec
+                        segments.append(
+                            TranscriptSegment(start=abs_start, end=abs_end, text=text)
+                        )
+                asr_progress()
+    except KeyboardInterrupt as exc:
+        raise TranscriptionInterrupted(segments) from exc
+    finally:
+        transformers_logger.setLevel(previous_transformers_level)
+
+    return segments
+
+
+def transcribe_with_whisper(
+    video_path: Path,
+    model_name: str = DEFAULT_WHISPER_MODEL,
+    language: str | None = DEFAULT_LANGUAGE,
+    device: str = DEFAULT_ASR_DEVICE,
+    dtype: str = DEFAULT_ASR_DTYPE,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+) -> list[TranscriptSegment]:
+    """Transcreve com faster-whisper, mantendo tempos de cada palavra."""
+    if device != "cuda" or dtype != "float16":
+        raise ValueError("A transcrição requer CUDA e float16.")
+    _register_windows_cuda_dll_directories()
+    try:
+        from faster_whisper import WhisperModel
+        from faster_whisper.utils import _MODELS
+    except ImportError as exc:
+        raise RuntimeError("Instale faster-whisper para usar --asr-backend whisper.") from exc
+
+    _prepare_huggingface_cache(_MODELS.get(model_name, model_name))
+    waveform = decode_audio_16k(video_path, start_sec=start_sec, end_sec=end_sec)
+    if not waveform.size:
+        return []
+    duration_ms = max(1, round(len(waveform) / 16))
+    language_code = language.strip().lower().split("-")[0] if language else None
+    segments: list[TranscriptSegment] = []
+    with alive_bar(duration_ms, title="Transcrevendo comentários", enrich_print=False) as progress:
+        model = WhisperModel(model_name, device="cuda", compute_type="float16")
+        results, _ = model.transcribe(
+            waveform, language=language_code, beam_size=5,
+            word_timestamps=True, vad_filter=False,
         )
-
-    for item in aligned_items or []:
-        text = re.sub(r"\s+", " ", item.text).strip()
-        if not text:
-            continue
-        abs_start = float(item.start_time) + start_sec
-        abs_end = float(item.end_time) + start_sec
-        segments.append(TranscriptSegment(start=abs_start, end=abs_end, text=text))
-
-    print(f"Transcrição concluída: {len(segments)} trechos alinhados.")
+        completed_ms = 0
+        try:
+            for result in results:
+                words = getattr(result, "words", None)
+                if words:
+                    for word in words:
+                        text = word.word.strip()
+                        if text:
+                            segments.append(TranscriptSegment(
+                                start_sec + word.start, start_sec + word.end, text
+                            ))
+                elif result.text.strip():
+                    segments.append(TranscriptSegment(
+                        start_sec + result.start, start_sec + result.end, result.text.strip()
+                    ))
+                current_ms = min(duration_ms, max(completed_ms, round(result.end * 1000)))
+                progress(current_ms - completed_ms)
+                completed_ms = current_ms
+        except KeyboardInterrupt as exc:
+            raise TranscriptionInterrupted(segments) from exc
+        progress(duration_ms - completed_ms)
     return segments
 
 
@@ -439,21 +552,28 @@ def extract_transcript(
     start_sec: float = 0.0,
     end_sec: float | None = None,
     video_title: str | None = None,
+    backend: str = "qwen",
 ) -> list[TranscriptSegment]:
     """Obtém a transcrição via legenda (.vtt/.srt) ou Qwen3-ASR."""
     if device != "cuda":
         raise ValueError("A transcrição aceita exclusivamente device='cuda'; CPU e auto estão desativados.")
 
     if subtitle_path is not None and subtitle_path.exists():
-        print(f"Extraindo comentários da legenda: {subtitle_path.name}")
         segments = parse_subtitle_file(
             subtitle_path,
             start_sec=start_sec,
             end_sec=end_sec,
         )
-        print(f"Legenda carregada: {len(segments)} trechos de fala.")
         if segments:
             return segments
+
+    if backend == "whisper":
+        return transcribe_with_whisper(
+            video_path, model_name=asr_model, language=language, device=device,
+            dtype=dtype, start_sec=start_sec, end_sec=end_sec,
+        )
+    if backend != "qwen":
+        raise ValueError(f"Backend de transcrição desconhecido: {backend}")
 
     return transcribe_video_audio(
         video_path=video_path,

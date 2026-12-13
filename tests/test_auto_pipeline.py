@@ -106,8 +106,19 @@ def test_qwen_transcriber_uses_forced_alignment_and_absolute_timestamps(monkeypa
         return np.zeros(16000, dtype=np.float32)
 
     fake_qwen_asr = types.ModuleType("qwen_asr")
+    fake_qwen_asr.__path__ = []
     fake_qwen_asr.Qwen3ASRModel = FakeQwen3ASRModel
+    fake_qwen_inference = types.ModuleType("qwen_asr.inference")
+    fake_qwen_inference.__path__ = []
+    fake_qwen_utils = types.ModuleType("qwen_asr.inference.utils")
+    fake_qwen_utils.MAX_FORCE_ALIGN_INPUT_SECONDS = 180
+    fake_qwen_utils.SAMPLE_RATE = 16000
+    fake_qwen_utils.split_audio_into_chunks = lambda waveform, sr, max_chunk_sec: [
+        (waveform, 0.0)
+    ]
     monkeypatch.setitem(sys.modules, "qwen_asr", fake_qwen_asr)
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference", fake_qwen_inference)
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.utils", fake_qwen_utils)
     monkeypatch.setattr(transcriber, "_register_windows_cuda_dll_directories", lambda: None)
     monkeypatch.setattr(transcriber, "decode_audio_16k", fake_decode_audio)
 

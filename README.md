@@ -29,6 +29,22 @@ chess moves. The first run downloads both model weights. ASR and alignment infer
 automatic language detection by default. Audio/video decoding and other data preparation may still
 use the CPU. Transcripts may still contain recognition errors.
 
+For an alternative multilingual model, select faster-whisper with
+`--asr-backend whisper`. It defaults to `large-v3-turbo`; select a different
+CTranslate2-compatible Whisper model with `--asr-model`. Both backends use CUDA.
+For example:
+
+```bash
+video2pgn "path/to/game.mp4" --asr-backend whisper --language pt
+```
+
+The complete recognized transcript is saved beside the PGN as
+`<video-name>.transcricao.srt`, including speech between games and after the
+last detected move. By default all recognized speech is also assigned to a PGN
+node based on its timestamp; long gaps may therefore appear on the preceding
+move. `--max-comment-tail` can restrict those PGN comments, while the SRT keeps
+the complete recognized transcript. The SRT is also saved if no games are detected.
+
 ## Installation and usage
 
 ```bash

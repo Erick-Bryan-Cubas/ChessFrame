@@ -219,7 +219,9 @@ def detections_to_matrix(
 class PieceDetector:
     """Wrapper sobre Ultralytics YOLO para detectar tabuleiro e peças 2D automaticamente."""
 
-    def __init__(self, model_path: Path | str, conf: float = 0.35) -> None:
+    def __init__(
+        self, model_path: Path | str, conf: float = 0.35, verbose: bool = True
+    ) -> None:
         import torch
 
         model_file = Path(model_path)
@@ -236,7 +238,8 @@ class PieceDetector:
         self.model = YOLO(str(model_file))
         self.device = 0
         self.conf = conf
-        print(f"YOLO usando GPU CUDA: {torch.cuda.get_device_name(self.device)}")
+        if verbose:
+            print(f"YOLO usando GPU CUDA: {torch.cuda.get_device_name(self.device)}")
 
     def detect_board_bbox(
         self, frame: np.ndarray, board_conf: float = 0.40

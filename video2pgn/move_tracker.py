@@ -163,6 +163,7 @@ def group_nearby_game_variations(
         if (
             target is not None
             and target.initial_fen == game.initial_fen
+            and target.flipped == game.flipped
             and 0
             <= game.start_timestamp_sec - last_activity_sec[id(target)]
             <= max_gap_sec

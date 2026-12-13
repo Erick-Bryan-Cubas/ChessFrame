@@ -3,10 +3,10 @@ from __future__ import annotations
 import argparse
 import gc
 from pathlib import Path
-import time
 import chess
 import cv2
 import numpy as np
+from alive_progress import alive_bar
 
 from .detector import PieceDetector
 from .model_manager import DEFAULT_MODEL_PATH, ensure_model_weights
@@ -17,8 +17,11 @@ from .transcriber import (
     DEFAULT_ASR_DEVICE,
     DEFAULT_ASR_DTYPE,
     DEFAULT_ASR_MODEL,
+    DEFAULT_WHISPER_MODEL,
     TranscriptSegment,
+    TranscriptionInterrupted,
     extract_transcript,
+    save_transcript_srt,
 )
 from .video_source import resolve_video_source
 
@@ -82,11 +85,12 @@ def process_video(
     extract_comments: bool = True,
     subtitles_path: Path | None = None,
     asr_model: str = DEFAULT_ASR_MODEL,
+    asr_backend: str = "qwen",
     language: str | None = DEFAULT_LANGUAGE,
     asr_device: str = DEFAULT_ASR_DEVICE,
     asr_dtype: str = DEFAULT_ASR_DTYPE,
     comment_offset: float = 1.5,
-    max_comment_tail: float = 45.0,
+    max_comment_tail: float | None = None,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
 ) -> Path:
     """Pipeline automático completo: vídeo/URL -> YOLO -> transcrição -> arquivo PGN."""
@@ -107,7 +111,7 @@ def process_video(
     if select_roi:
         fixed_bbox = select_board_roi(video_path, start_sec=start_sec)
 
-    detector = PieceDetector(model_path=resolved_model, conf=conf)
+    detector = PieceDetector(model_path=resolved_model, conf=conf, verbose=False)
     tracker = MoveTracker(
         initial_fen=initial_fen,
         debounce_frames=debounce,
@@ -131,143 +135,112 @@ def process_video(
         if (end_sec is not None and total_frames > 0)
         else (int(round(end_sec * native_fps)) if end_sec is not None else total_frames)
     )
+    has_frame_limit = total_frames > 0 or end_sec is not None
 
     if start_frame > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
-    comments_status = "ativo" if extract_comments else "desativado"
-    print(
-        f"Processando '{video_path.name}' "
-        f"(duração: {format_timestamp(total_duration)} | amostragem: {fps_sample} FPS | "
-        f"comentários: {comments_status})"
-    )
 
     current_bbox = fixed_bbox
     last_sig: np.ndarray | None = None
     last_raw_matrix: list[list[str]] | None = None
     yolo_calls = 0
     sampled_frames = 0
-    skipped_static = 0
-    last_progress_time = time.monotonic()
 
     frame_idx = start_frame
-    last_timestamp_sec = start_sec
     interrupted = False
+    progress_total = (
+        max(1, (max(0, end_frame - start_frame) + frame_interval - 1) // frame_interval)
+        if has_frame_limit
+        else None
+    )
 
-    try:
-        while True:
-            if end_frame > 0 and frame_idx > end_frame:
-                break
-
-            is_sample = (frame_idx - start_frame) % frame_interval == 0
-            if not is_sample:
-                if not cap.grab():
+    with alive_bar(
+        progress_total,
+        title="Extraindo PGN",
+        enrich_print=False,
+    ) as pgn_progress:
+        try:
+            while True:
+                if has_frame_limit and frame_idx >= end_frame:
                     break
-                frame_idx += 1
-                continue
 
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                break
-
-            sampled_frames += 1
-            timestamp_sec = frame_idx / native_fps
-            last_timestamp_sec = timestamp_sec
-
-            # 1. Detecção automática do tabuleiro (se não estiver fixado)
-            if current_bbox is None:
-                detected_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
-                yolo_calls += 1
-                if detected_bbox is not None:
-                    current_bbox = detected_bbox
-                    last_sig = None
-                    last_raw_matrix = None
-                    print(
-                        f"[{format_timestamp(timestamp_sec)}] "
-                        f"Tabuleiro detectado automaticamente: bbox={current_bbox}"
-                    )
-                else:
+                is_sample = (frame_idx - start_frame) % frame_interval == 0
+                if not is_sample:
+                    if not cap.grab():
+                        break
                     frame_idx += 1
                     continue
 
-            x, y, w, h = current_bbox
-            board_crop = frame[y : y + h, x : x + w]
-            if board_crop.size == 0:
-                current_bbox = fixed_bbox
-                frame_idx += 1
-                continue
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
 
-            # 2. Fast frame-diff: pula inferência YOLO quando o tabuleiro está parado
-            sig = _crop_signature(board_crop)
+                sampled_frames += 1
+                pgn_progress()
+                timestamp_sec = frame_idx / native_fps
 
-            if (
-                last_sig is not None
-                and last_raw_matrix is not None
-                and float(np.mean(np.abs(sig - last_sig))) < motion_threshold
-            ):
-                raw_matrix = last_raw_matrix
-                skipped_static += 1
-            else:
-                raw_matrix, piece_count = detector.detect_matrix(board_crop, flipped=False)
-                yolo_calls += 1
-
-                if piece_count < 4 and fixed_bbox is None:
-                    new_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
+                # 1. Detecção automática do tabuleiro (se não estiver fixado)
+                if current_bbox is None:
+                    detected_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
                     yolo_calls += 1
-                    if new_bbox is None:
-                        current_bbox = None
+                    if detected_bbox is not None:
+                        current_bbox = detected_bbox
                         last_sig = None
                         last_raw_matrix = None
+                    else:
                         frame_idx += 1
                         continue
-                    current_bbox = new_bbox
-                    x, y, w, h = current_bbox
-                    board_crop = frame[y : y + h, x : x + w]
-                    sig = _crop_signature(board_crop)
-                    raw_matrix, _ = detector.detect_matrix(board_crop, flipped=False)
+
+                x, y, w, h = current_bbox
+                board_crop = frame[y : y + h, x : x + w]
+                if board_crop.size == 0:
+                    current_bbox = fixed_bbox
+                    frame_idx += 1
+                    continue
+
+                # 2. Fast frame-diff: pula inferência YOLO quando o tabuleiro está parado
+                sig = _crop_signature(board_crop)
+
+                if (
+                    last_sig is not None
+                    and last_raw_matrix is not None
+                    and float(np.mean(np.abs(sig - last_sig))) < motion_threshold
+                ):
+                    raw_matrix = last_raw_matrix
+                else:
+                    raw_matrix, piece_count = detector.detect_matrix(board_crop, flipped=False)
                     yolo_calls += 1
 
-                last_sig = sig
-                last_raw_matrix = raw_matrix
+                    if piece_count < 4 and fixed_bbox is None:
+                        new_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
+                        yolo_calls += 1
+                        if new_bbox is None:
+                            current_bbox = None
+                            last_sig = None
+                            last_raw_matrix = None
+                            frame_idx += 1
+                            continue
+                        current_bbox = new_bbox
+                        x, y, w, h = current_bbox
+                        board_crop = frame[y : y + h, x : x + w]
+                        sig = _crop_signature(board_crop)
+                        raw_matrix, _ = detector.detect_matrix(board_crop, flipped=False)
+                        yolo_calls += 1
 
-            # 3. Atualiza o rastreador
-            events = tracker.step(
-                raw_matrix, timestamp_sec, timestamp_formatter=format_timestamp
-            )
-            for event in events:
-                ts = format_timestamp(event.timestamp_sec)
-                if event.kind == "game_start":
-                    print(
-                        f"[{ts}] >>> Partida #{event.game_index} iniciada "
-                        f"(orientação: {event.orientation})"
-                    )
-                elif event.kind == "move":
-                    print(f"[{ts}] Partida #{event.game_index} | Lance: {event.san}")
-                elif event.kind == "variation_backtrack":
-                    print(
-                        f"[{ts}] Partida #{event.game_index} | "
-                        f"Retorno detectado (abrindo variação)"
-                    )
+                    last_sig = sig
+                    last_raw_matrix = raw_matrix
 
-            # 4. Progresso periódico no terminal (a cada 5s reais)
-            now = time.monotonic()
-            if now - last_progress_time >= 5.0:
-                pct = (frame_idx / total_frames) * 100.0 if total_frames > 0 else 0.0
-                total_moves = sum(g.move_count for g in tracker.games)
-                print(
-                    f"  Progresso: {pct:5.1f}% "
-                    f"[{format_timestamp(timestamp_sec)} / {format_timestamp(total_duration)}] | "
-                    f"Partidas: {len(tracker.games)} | Lances: {total_moves} | "
-                    f"YOLO: {yolo_calls} | Estáticos pulados: {skipped_static}"
+                # 3. Atualiza o rastreador
+                tracker.step(
+                    raw_matrix, timestamp_sec, timestamp_formatter=format_timestamp
                 )
-                last_progress_time = now
 
-            frame_idx += 1
-    except KeyboardInterrupt:
-        interrupted = True
-        print("\nInterrompido pelo usuário (Ctrl+C). Salvando o PGN coletado até aqui...")
-    finally:
-        cap.release()
+                frame_idx += 1
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nInterrompido pelo usuário (Ctrl+C). Salvando o PGN coletado até aqui...")
+        finally:
+            cap.release()
 
     # YOLO is no longer needed; release its GPU allocations before loading both
     # Qwen models, especially important on GPUs with limited VRAM.
@@ -287,15 +260,14 @@ def process_video(
     )
     valid_games = [g for g in tracker.games if g.move_count > 0]
     transcript_segments: list[TranscriptSegment] = []
-    if extract_comments and valid_games and not interrupted:
+    if extract_comments and not interrupted:
         effective_end = end_sec
-        if effective_end is None and total_duration > 0 and last_timestamp_sec + 5.0 < total_duration:
-            effective_end = last_timestamp_sec + max_comment_tail
         try:
             transcript_segments = extract_transcript(
                 video_path=video_path,
                 subtitle_path=effective_subtitles,
-                asr_model=asr_model,
+                asr_model=(DEFAULT_WHISPER_MODEL if asr_backend == "whisper" and asr_model == DEFAULT_ASR_MODEL else asr_model),
+                backend=asr_backend,
                 language=language,
                 device=asr_device,
                 dtype=asr_dtype,
@@ -303,10 +275,34 @@ def process_video(
                 end_sec=effective_end,
                 video_title=event_title,
             )
+        except TranscriptionInterrupted as exc:
+            interrupted = True
+            transcript_segments = exc.segments
+            print("\nTranscrição interrompida. Salvando os trechos concluídos...")
         except KeyboardInterrupt:
+            interrupted = True
             print(
                 "\nTranscrição interrompida pelo usuário. Salvando PGN apenas com timestamps..."
             )
+        except Exception:
+            partial_path = output_pgn.with_suffix(".parcial.pgn")
+            suffix = 2
+            while partial_path.exists():
+                partial_path = output_pgn.with_suffix(f".parcial-{suffix}.pgn")
+                suffix += 1
+            export_games_pgn(
+                games=tracker.games,
+                output_path=partial_path,
+                event_name=event_title,
+            )
+            print(f"Falha na transcrição. Lances salvos em: {partial_path}")
+            raise
+
+    if transcript_segments:
+        transcript_path = output_pgn.with_suffix(".transcricao.srt")
+        if effective_subtitles is not None and transcript_path.resolve() == effective_subtitles.resolve():
+            transcript_path = output_pgn.with_suffix(".transcricao-extraida.srt")
+        save_transcript_srt(transcript_segments, transcript_path)
 
     saved_path = export_games_pgn(
         games=tracker.games,
@@ -325,6 +321,8 @@ def process_video(
         f"{len(transcript_segments)} trechos de comentário, "
         f"{yolo_calls} inferências YOLO em {sampled_frames} frames amostrados)."
     )
+    if transcript_segments:
+        print(f"Transcrição salva em: {transcript_path}")
     return saved_path
 
 
@@ -385,12 +383,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opcional: arquivo de legenda .vtt/.srt para extrair comentários sem rodar Qwen3-ASR.",
     )
     parser.add_argument(
+        "--asr-backend",
+        choices=("qwen", "whisper"),
+        default="qwen",
+        help="Motor de transcrição: qwen (padrão) ou whisper.",
+    )
+    parser.add_argument(
         "--asr-model",
         "--whisper-model",
         dest="asr_model",
         type=str,
         default=DEFAULT_ASR_MODEL,
-        help=f"Checkpoint Qwen3-ASR (padrão: {DEFAULT_ASR_MODEL}).",
+        help=f"Modelo ASR (padrão: {DEFAULT_ASR_MODEL} para qwen; {DEFAULT_WHISPER_MODEL} para whisper).",
     )
     parser.add_argument(
         "--language",
@@ -425,8 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-comment-tail",
         type=float,
-        default=45.0,
-        help="Segundos máximos de fala anexados após o último lance de uma partida (padrão: 45).",
+        default=None,
+        help="Limita comentários após o último lance de cada partida; por padrão não há limite.",
     )
     parser.add_argument(
         "--bbox",
@@ -546,6 +550,7 @@ def main(argv: list[str] | None = None) -> None:
         extract_comments=not args.no_comments,
         subtitles_path=args.subtitles,
         asr_model=args.asr_model,
+        asr_backend=args.asr_backend,
         language=args.language,
         asr_device=args.asr_device,
         asr_dtype=args.asr_dtype,

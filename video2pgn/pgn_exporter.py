@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from bisect import bisect_right
 import re
 from typing import TYPE_CHECKING
 
@@ -78,14 +79,15 @@ def align_transcript_to_games(
     games: list[GameRecord],
     segments: list[TranscriptSegment],
     comment_offset_sec: float = 1.5,
-    max_tail_sec: float = 45.0,
+    max_tail_sec: float | None = None,
 ) -> int:
     """
     Alinha segmentos transcritos aos nós (início de partida e lances) das partidas detectadas.
 
     Cada segmento é associado ao último evento cujo timestamp ajustado
-    (`event_ts - comment_offset_sec`) ocorreu antes ou no ponto médio da fala,
-    limitando a janela após o último lance de cada partida em `max_tail_sec`.
+    (`event_ts - comment_offset_sec`) ocorreu antes ou no ponto médio da fala.
+    Por padrão, a primeira e a última janela também cobrem o início e o fim
+    da transcrição. Um limite explícito de cauda restaura a janela limitada.
     Retorna a quantidade de nós que receberam comentário falado.
     """
     if not segments:
@@ -94,6 +96,22 @@ def align_transcript_to_games(
     non_empty_games = [g for g in games if g.move_count > 0]
     if not non_empty_games:
         return 0
+
+    if max_tail_sec is None:
+        anchors = sorted(
+            [(g.start_timestamp_sec, g.pgn_game) for g in non_empty_games]
+            + [(ts, node) for g in non_empty_games for node, ts in g.move_timeline],
+            key=lambda item: item[0],
+        )
+        times = [ts - comment_offset_sec for ts, _ in anchors]
+        grouped: dict[int, tuple[object, list[str]]] = {}
+        for seg in sorted(segments, key=lambda s: (s.start, s.end)):
+            index = max(0, bisect_right(times, seg.midpoint) - 1)
+            node = anchors[index][1]
+            grouped.setdefault(id(node), (node, []))[1].append(seg.text)
+        for node, chunks in grouped.values():
+            append_pgn_comment(node, " ".join(chunks))
+        return len(grouped)
 
     windows: list[tuple[float, float, object]] = []
     for g_idx, record in enumerate(non_empty_games):
@@ -156,7 +174,7 @@ def export_games_pgn(
     event_name: str = "Video2PGN",
     transcript_segments: list[TranscriptSegment] | None = None,
     comment_offset_sec: float = 1.5,
-    max_tail_sec: float = 45.0,
+    max_tail_sec: float | None = None,
 ) -> Path:
     """Exporta partidas (com variações, timestamps e comentários falados) em um único .pgn."""
     non_empty_games = [g for g in games if g.move_count > 0]
