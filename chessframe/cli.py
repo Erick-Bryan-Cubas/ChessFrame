@@ -13,6 +13,7 @@ from .move_tracker import MoveTracker, group_nearby_game_variations
 from .observations import Observation, scan_video
 from .pgn_exporter import export_games_pgn
 from .pipeline_cache import PipelineCache, file_identity
+from .puzzles import Puzzle, detect_puzzles, export_puzzles
 from .review_recovery import recover_mates_seen_in_live_play
 from .tracking import deserialize_games, save_debug_frames, serialize_games, track_observations
 from .transcriber import (
@@ -29,6 +30,7 @@ from .transcriber import (
 from .video_source import resolve_video_source
 
 DEFAULT_OUTPUT_DIR = Path("pgn")
+DEFAULT_CACHE_DIR = Path(".cache/chessframe")
 
 
 def select_board_roi(video_path: Path, start_sec: float = 0.0) -> tuple[int, int, int, int]:
@@ -89,12 +91,16 @@ def process_video(
     comment_offset: float = 1.5,
     max_comment_tail: float | None = None,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
-    cache_dir: Path | None = Path(".cache/video2pgn"),
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
     retrack: bool = False,
     retranscribe: bool = False,
     debug: bool = False,
+    mode: str = "auto",
+    puzzle_turn: str | None = None,
 ) -> Path:
-    """Pipeline automático completo: vídeo/URL -> YOLO -> transcrição -> arquivo PGN."""
+    """Extrai partidas, puzzles e transcrição de um vídeo."""
+    if mode not in ("auto", "games", "puzzles") or puzzle_turn not in (None, "white", "black"):
+        raise ValueError("Modo de extração ou lado a jogar inválido.")
     resolved = resolve_video_source(
         source,
         download_subtitles=extract_comments and subtitles_path is None,
@@ -114,14 +120,27 @@ def process_video(
 
     if fps_sample <= 0 or start_sec < 0 or (end_sec is not None and end_sec <= start_sec):
         raise ValueError("Informe FPS positivo e um intervalo de vídeo válido.")
-    cache = PipelineCache(video_path, cache_dir)
+    cache = PipelineCache(
+        video_path, cache_dir,
+        legacy_root=Path(".cache/video2pgn") if cache_dir == DEFAULT_CACHE_DIR else None,
+    )
     detection_settings = [1, file_identity(resolved_model), fixed_bbox, fps_sample,
                           conf, board_conf, start_sec, end_sec, motion_threshold]
     detection_path = cache.path("detections", detection_settings)
-    timeline_path = cache.path("timeline", [10, detection_settings, initial_fen, debounce,
-                                             max_mismatches, max_plies, orientation, variation_gap])
-    timeline = cache.read(timeline_path) if not retrack and not debug else None
+    timeline_settings = [10, detection_settings, initial_fen, debounce,
+                         max_mismatches, max_plies, orientation, variation_gap]
+    timeline_path = cache.path("timeline", timeline_settings)
+    puzzle_path = cache.path("puzzles", [1, timeline_settings, mode, puzzle_turn])
+    timeline = cache.load(timeline_path) if not retrack and not debug else None
     games = None
+    puzzles: list[Puzzle] | None = [] if mode == "games" else None
+    if puzzles is None and not retrack and not debug:
+        saved_puzzles = cache.load(puzzle_path)
+        if saved_puzzles is not None:
+            try:
+                puzzles = [Puzzle(**entry) for entry in saved_puzzles]
+            except (KeyError, TypeError, ValueError):
+                pass
     if timeline is not None:
         try:
             games = deserialize_games(timeline["games"])
@@ -130,10 +149,10 @@ def process_video(
     interrupted = False
     diagnostic = [] if debug else None
     yolo_calls = 0
-    if games is None:
-        observations: list[Observation] = []
-        saved_detections = cache.read(detection_path)
-        detection_reused = False
+    observations: list[Observation] = []
+    detection_reused = False
+    if games is None or puzzles is None:
+        saved_detections = cache.load(detection_path)
         if saved_detections is not None:
             try:
                 observations = [Observation(**entry) for entry in saved_detections["observations"]]
@@ -159,6 +178,9 @@ def process_video(
                 import torch
                 torch.cuda.empty_cache()
         sampled_frames = len(observations)
+    else:
+        sampled_frames = timeline["frames"]
+    if games is None:
         tracker = MoveTracker(
             initial_fen=initial_fen, debounce_frames=debounce, max_mismatches=max_mismatches,
             max_plies=max_plies, orientation=orientation, reject_ambiguous=True,
@@ -171,12 +193,24 @@ def process_video(
         recover_mates_seen_in_live_play(games, observations, max_plies)
         if not interrupted:
             cache.write(timeline_path, {"games": serialize_games(games), "frames": sampled_frames})
-    else:
-        sampled_frames = timeline["frames"]
+    if puzzles is None:
+        puzzles = detect_puzzles(
+            observations, games, orientation=orientation, turn=puzzle_turn,
+            forced=mode == "puzzles",
+        )
+        if not interrupted:
+            cache.write(puzzle_path, [asdict(puzzle) for puzzle in puzzles])
     if diagnostic is not None:
         diagnostic_path = output_pgn.with_suffix(".diagnostico.json")
-        cache.write(diagnostic_path, {"frames": diagnostic, "timeline": serialize_games(games)})
+        cache.write(diagnostic_path, {
+            "frames": diagnostic, "timeline": serialize_games(games),
+            "puzzles": [asdict(puzzle) for puzzle in puzzles],
+        })
     valid_games = [game for game in games if game.move_count > 0]
+    manifest = None
+    if mode != "games" and (puzzles or mode == "puzzles" or output_pgn.with_suffix(".puzzles.json").exists()):
+        manifest = export_puzzles(puzzles, output_pgn, event_title)
+    write_games = mode == "games" or (mode == "auto" and (valid_games or not puzzles))
     transcript_segments: list[TranscriptSegment] = []
     if extract_comments and not interrupted:
         selected_model = asr_model
@@ -209,6 +243,10 @@ def process_video(
                 "\nTranscrição interrompida pelo usuário. Salvando PGN apenas com timestamps..."
             )
         except Exception:
+            if manifest is not None:
+                print(f"Posições salvas em: {manifest}")
+            if not write_games:
+                raise
             partial_path = output_pgn.with_suffix(".parcial.pgn")
             suffix = 2
             while partial_path.exists():
@@ -228,14 +266,16 @@ def process_video(
             transcript_path = output_pgn.with_suffix(".transcricao-extraida.srt")
         save_transcript_srt(transcript_segments, transcript_path)
 
-    saved_path = export_games_pgn(
-        games=games,
-        output_path=output_pgn,
-        event_name=event_title,
-        transcript_segments=transcript_segments,
-        comment_offset_sec=comment_offset,
-        max_tail_sec=max_comment_tail,
-    )
+    saved_path = manifest
+    if write_games:
+        saved_path = export_games_pgn(
+            games=games,
+            output_path=output_pgn,
+            event_name=event_title,
+            transcript_segments=transcript_segments,
+            comment_offset_sec=comment_offset,
+            max_tail_sec=max_comment_tail,
+        )
 
     total_moves = sum(g.move_count for g in valid_games)
     possible_reviews = sum(g.review_of is not None for g in valid_games)
@@ -243,19 +283,24 @@ def process_video(
     game_count = sum(g.activity == "game" for g in valid_games)
     uncertain_count = len(valid_games) - possible_reviews - analyses - game_count
     status = "Parcial salvo" if interrupted else "Concluído"
-    print(
-        f"{status}! PGN salvo em: {saved_path} "
-        f"({game_count} partida(s) detectada(s), {analyses} análise(s), "
-        f"{possible_reviews} possível(is) revisão(ões), {uncertain_count} sem classificação segura, "
-        f"{total_moves} lance(s), "
-        f"{len(transcript_segments)} trechos de comentário, "
-        f"{yolo_calls} inferências YOLO em {sampled_frames} frames amostrados)."
-    )
+    if write_games:
+        print(
+            f"{status}! PGN salvo em: {saved_path} "
+            f"({game_count} partida(s) detectada(s), {analyses} análise(s), "
+            f"{possible_reviews} possível(is) revisão(ões), {uncertain_count} sem classificação segura, "
+            f"{total_moves} lance(s), "
+            f"{len(transcript_segments)} trechos de comentário, "
+            f"{yolo_calls} inferências YOLO em {sampled_frames} frames amostrados)."
+        )
+    if manifest is not None:
+        fen_count = sum(puzzle.fen is not None for puzzle in puzzles)
+        print(f"Posições salvas em: {manifest} ({len(puzzles)} registro(s), {fen_count} FEN(s)).")
     if transcript_segments:
         print(f"Transcrição salva em: {transcript_path}")
     if diagnostic is not None:
         save_debug_frames(video_path, output_pgn.with_suffix(".diagnostico"), games)
         print(f"Diagnóstico salvo em: {diagnostic_path}")
+    assert saved_path is not None
     return saved_path
 
 
@@ -272,8 +317,8 @@ def resolve_output_path(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="video2pgn",
-        description="CLI automática com YOLO + Qwen3-ASR para extrair PGN com comentários de vídeos de xadrez 2D.",
+        prog="chessframe",
+        description="Extrai partidas, puzzles e comentários de vídeos de xadrez.",
     )
     parser.add_argument(
         "source",
@@ -281,11 +326,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Caminho de vídeo local (.mp4, .mkv, ...) OU link do YouTube.",
     )
     parser.add_argument(
+        "--mode", choices=("auto", "games", "puzzles"), default="auto",
+        help="Por padrão, detecta partidas e puzzles. Use games ou puzzles para limitar a saída.",
+    )
+    parser.add_argument(
+        "--puzzle-turn", choices=("white", "black"),
+        help="Informa o lado a jogar nos puzzles do trecho selecionado.",
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
         default=None,
-        help="Caminho completo do arquivo PGN (sobrepõe --output-dir).",
+        help="Caminho do PGN e nome base dos arquivos de puzzle e da transcrição.",
     )
     parser.add_argument(
         "--output-dir",
@@ -494,10 +547,12 @@ def main(argv: list[str] | None = None) -> None:
         comment_offset=args.comment_offset,
         max_comment_tail=args.max_comment_tail,
         output_dir=args.output_dir,
-        cache_dir=None if args.no_cache else Path(".cache/video2pgn"),
+        cache_dir=None if args.no_cache else DEFAULT_CACHE_DIR,
         retrack=args.retrack,
         retranscribe=args.retranscribe,
         debug=args.debug,
+        mode=args.mode,
+        puzzle_turn=args.puzzle_turn,
     )
 
 

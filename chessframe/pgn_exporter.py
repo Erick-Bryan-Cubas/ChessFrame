@@ -216,7 +216,7 @@ def align_transcript_to_games(
 def export_games_pgn(
     games: list[GameRecord],
     output_path: Path,
-    event_name: str = "Video2PGN",
+    event_name: str = "ChessFrame",
     transcript_segments: list[TranscriptSegment] | None = None,
     comment_offset_sec: float = 1.5,
     max_tail_sec: float | None = None,
@@ -245,6 +245,9 @@ def export_games_pgn(
             pgn_game.headers["Video2PGNAnalysisAt"] = ", ".join(
                 format_timestamp(ts) for ts in record.analysis_timestamps
             )
+        for field in ("Type", "ReviewOf", "ReviewAt", "AnalysisOf", "AnalysisAt"):
+            if f"Video2PGN{field}" in pgn_game.headers:
+                pgn_game.headers[f"ChessFrame{field}"] = pgn_game.headers[f"Video2PGN{field}"]
         if not has_pgn_comment(pgn_game):
             orient = "Pretas embaixo" if record.flipped else "Brancas embaixo"
             append_pgn_comment(

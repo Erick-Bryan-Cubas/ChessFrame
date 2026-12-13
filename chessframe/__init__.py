@@ -1,4 +1,4 @@
-"""Video2PGN: CLI automática para extração de PGN com comentários de vídeos de xadrez 2D."""
+"""ChessFrame extrai partidas, posições e comentários de vídeos de xadrez."""
 
 from .move_tracker import DetectedEvent, GameRecord, MoveTracker
 from .pgn_exporter import (
@@ -23,4 +23,4 @@ __all__ = [
     "sanitize_pgn_text",
 ]
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"

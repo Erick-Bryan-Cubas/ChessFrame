@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "video2pgn"
-version = "0.4.1"
-description = "CLI Open Source automática para extrair PGN com timestamps e comentários transcritos de vídeos de xadrez 2D (local ou YouTube)."
+name = "chessframe"
+version = "0.5.0"
+description = "Extrai partidas, posições de puzzles e comentários de vídeos de xadrez."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -29,7 +29,8 @@ gpu = [
 ]
 
 [project.scripts]
-video2pgn = "video2pgn.cli:main"
+chessframe = "chessframe.cli:main"
+video2pgn = "chessframe.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["video2pgn*"]
+include = ["chessframe*"]

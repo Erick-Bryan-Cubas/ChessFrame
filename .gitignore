@@ -38,6 +38,8 @@ htmlcov/
 models/*.pt
 models/*.onnx
 *.pgn
+*.puzzles.fen
+*.puzzles.json
 *.mp4
 *.mkv
 *.webm

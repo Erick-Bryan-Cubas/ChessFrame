@@ -13,8 +13,10 @@ def file_identity(path: Path) -> tuple[str, int, int]:
 
 
 class PipelineCache:
-    def __init__(self, video: Path, root: Path | None) -> None:
-        self.root = root / self._key(file_identity(video)) if root is not None else None
+    def __init__(self, video: Path, root: Path | None, *, legacy_root: Path | None = None) -> None:
+        key = self._key(file_identity(video))
+        self.root = root / key if root is not None else None
+        self.legacy_root = legacy_root / key if root is not None and legacy_root is not None else None
 
     @staticmethod
     def _key(values: object) -> str:
@@ -24,6 +26,12 @@ class PipelineCache:
         if self.root is None:
             return None
         return self.root / f"{stage}-{self._key(settings)}.json"
+
+    def load(self, path: Path | None):
+        data = self.read(path)
+        if data is None and path is not None and self.legacy_root is not None:
+            return self.read(self.legacy_root / path.name)
+        return data
 
     @staticmethod
     def read(path: Path | None):
@@ -36,13 +44,16 @@ class PipelineCache:
 
     @staticmethod
     def write(path: Path | None, data: object) -> None:
-        if path is None:
-            return
+        if path is not None:
+            PipelineCache.write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+    @staticmethod
+    def write_text(path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as file:
             temporary_path = Path(file.name)
             try:
-                json.dump(data, file, ensure_ascii=False, separators=(",", ":"))
+                file.write(content)
                 file.close()
                 os.replace(temporary_path, path)
             finally:

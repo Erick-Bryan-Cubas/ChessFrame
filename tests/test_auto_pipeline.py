@@ -5,27 +5,27 @@ import pytest
 import chess
 import numpy as np
 
-from video2pgn.detector import (
+from chessframe.detector import (
     PieceDetector,
     detections_to_matrix,
     extract_board_bbox,
     flip_matrix,
     normalize_piece_label,
 )
-from video2pgn.cli import build_parser, resolve_output_path
-from video2pgn.move_tracker import (
+from chessframe.cli import build_parser, resolve_output_path
+from chessframe.move_tracker import (
     MoveTracker,
     board_to_matrix,
     group_nearby_game_variations,
 )
-from video2pgn.pgn_exporter import (
+from chessframe.pgn_exporter import (
     append_pgn_comment,
     export_games_pgn,
     format_timestamp,
     has_pgn_comment,
     sanitize_pgn_text,
 )
-from video2pgn.transcriber import (
+from chessframe.transcriber import (
     TranscriptSegment,
     parse_subtitle_file,
     transcribe_video_audio,
@@ -35,6 +35,7 @@ from video2pgn.transcriber import (
 def test_cli_defaults_to_automatic_language_and_gpu() -> None:
     args = build_parser().parse_args(["video.mp4"])
 
+    assert args.mode == "auto"
     assert args.language is None
     assert args.asr_model == "Qwen/Qwen3-ASR-0.6B"
     assert args.asr_device == "cuda"
@@ -75,7 +76,7 @@ def test_transcriber_rejects_cpu_device_before_decoding() -> None:
 
 
 def test_qwen_transcriber_uses_forced_alignment_and_absolute_timestamps(monkeypatch) -> None:
-    import video2pgn.transcriber as transcriber
+    import chessframe.transcriber as transcriber
 
     captured: dict[str, object] = {}
 
@@ -293,7 +294,7 @@ def test_group_nearby_games_does_not_merge_short_matching_openings() -> None:
 
 
 def test_review_and_uncertain_speech_survive_timeline_cache(tmp_path: Path) -> None:
-    from video2pgn.tracking import deserialize_games, serialize_games
+    from chessframe.tracking import deserialize_games, serialize_games
 
     sans = ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6"]
     original = MoveTracker()
@@ -329,15 +330,15 @@ def test_review_and_uncertain_speech_survive_timeline_cache(tmp_path: Path) -> N
 
 
 def test_srt_keeps_repeated_words_from_word_timed_transcript(tmp_path: Path) -> None:
-    from video2pgn.transcriber import save_transcript_srt
+    from chessframe.transcriber import save_transcript_srt
 
     words = [TranscriptSegment(5, 5.5, "sim"), TranscriptSegment(5.5, 6, "sim")]
     assert parse_subtitle_file(save_transcript_srt(words, tmp_path / "aula.srt")) == words
 
 
 def test_tracking_does_not_turn_an_animation_into_a_legal_half_move() -> None:
-    from video2pgn.observations import Observation
-    from video2pgn.tracking import track_observations
+    from chessframe.observations import Observation
+    from chessframe.tracking import track_observations
 
     tracker = MoveTracker(reject_ambiguous=True)
     observations = [
@@ -350,8 +351,8 @@ def test_tracking_does_not_turn_an_animation_into_a_legal_half_move() -> None:
 
 
 def test_review_can_recover_mate_only_if_it_was_also_seen_live() -> None:
-    from video2pgn.observations import Observation
-    from video2pgn.review_recovery import recover_mates_seen_in_live_play
+    from chessframe.observations import Observation
+    from chessframe.review_recovery import recover_mates_seen_in_live_play
 
     sans = ["f3", "e5", "g4", "Qh4#"]
     original = MoveTracker()
@@ -448,7 +449,7 @@ def test_piece_detector_requires_cuda(tmp_path: Path, monkeypatch) -> None:
 def test_pyav_decoder_does_not_pass_metadata_errors() -> None:
     import sys
     import types
-    from video2pgn.transcriber import _decode_audio_with_pyav
+    from chessframe.transcriber import _decode_audio_with_pyav
 
     called_kwargs = {}
 
@@ -512,7 +513,7 @@ def test_pyav_decoder_does_not_pass_metadata_errors() -> None:
 
 
 def test_register_windows_cuda_dll_directories(tmp_path: Path, monkeypatch) -> None:
-    import video2pgn.transcriber as transcriber
+    import chessframe.transcriber as transcriber
 
     site_packages = tmp_path / "site-packages"
     cublas_bin = site_packages / "nvidia" / "cublas" / "bin"
