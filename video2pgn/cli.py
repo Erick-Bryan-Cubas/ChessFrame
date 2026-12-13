@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import argparse
 import gc
+from dataclasses import asdict
 from pathlib import Path
 import chess
 import cv2
-import numpy as np
-from alive_progress import alive_bar
 
 from .detector import PieceDetector
 from .model_manager import DEFAULT_MODEL_PATH, ensure_model_weights
 from .move_tracker import MoveTracker, group_nearby_game_variations
-from .pgn_exporter import export_games_pgn, format_timestamp
+from .observations import Observation, scan_video
+from .pgn_exporter import export_games_pgn
+from .pipeline_cache import PipelineCache, file_identity
+from .review_recovery import recover_mates_seen_in_live_play
+from .tracking import deserialize_games, save_debug_frames, serialize_games, track_observations
 from .transcriber import (
     DEFAULT_LANGUAGE,
     DEFAULT_ASR_DEVICE,
@@ -57,12 +60,6 @@ def select_board_roi(video_path: Path, start_sec: float = 0.0) -> tuple[int, int
     return (x, y, w, h)
 
 
-def _crop_signature(board_crop: np.ndarray) -> np.ndarray:
-    """Assinatura leve em escala de cinza (128x128) para detectar se o tabuleiro mudou."""
-    small = cv2.resize(board_crop, (128, 128), interpolation=cv2.INTER_AREA)
-    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-
 def process_video(
     source: str,
     model_path: Path = DEFAULT_MODEL_PATH,
@@ -92,6 +89,10 @@ def process_video(
     comment_offset: float = 1.5,
     max_comment_tail: float | None = None,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
+    cache_dir: Path | None = Path(".cache/video2pgn"),
+    retrack: bool = False,
+    retranscribe: bool = False,
+    debug: bool = False,
 ) -> Path:
     """Pipeline automático completo: vídeo/URL -> YOLO -> transcrição -> arquivo PGN."""
     resolved = resolve_video_source(
@@ -111,170 +112,93 @@ def process_video(
     if select_roi:
         fixed_bbox = select_board_roi(video_path, start_sec=start_sec)
 
-    detector = PieceDetector(model_path=resolved_model, conf=conf, verbose=False)
-    tracker = MoveTracker(
-        initial_fen=initial_fen,
-        debounce_frames=debounce,
-        max_mismatches=max_mismatches,
-        max_plies=max_plies,
-        orientation=orientation,
-    )
-
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Não foi possível abrir o vídeo: {video_path}")
-
-    native_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    total_duration = total_frames / native_fps if total_frames > 0 else 0.0
-    frame_interval = max(1, int(round(native_fps / max(fps_sample, 0.1))))
-
-    start_frame = max(0, int(round(start_sec * native_fps)))
-    end_frame = (
-        min(total_frames, int(round(end_sec * native_fps)))
-        if (end_sec is not None and total_frames > 0)
-        else (int(round(end_sec * native_fps)) if end_sec is not None else total_frames)
-    )
-    has_frame_limit = total_frames > 0 or end_sec is not None
-
-    if start_frame > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
-    current_bbox = fixed_bbox
-    last_sig: np.ndarray | None = None
-    last_raw_matrix: list[list[str]] | None = None
-    yolo_calls = 0
-    sampled_frames = 0
-
-    frame_idx = start_frame
-    interrupted = False
-    progress_total = (
-        max(1, (max(0, end_frame - start_frame) + frame_interval - 1) // frame_interval)
-        if has_frame_limit
-        else None
-    )
-
-    with alive_bar(
-        progress_total,
-        title="Extraindo PGN",
-        enrich_print=False,
-    ) as pgn_progress:
+    if fps_sample <= 0 or start_sec < 0 or (end_sec is not None and end_sec <= start_sec):
+        raise ValueError("Informe FPS positivo e um intervalo de vídeo válido.")
+    cache = PipelineCache(video_path, cache_dir)
+    detection_settings = [1, file_identity(resolved_model), fixed_bbox, fps_sample,
+                          conf, board_conf, start_sec, end_sec, motion_threshold]
+    detection_path = cache.path("detections", detection_settings)
+    timeline_path = cache.path("timeline", [10, detection_settings, initial_fen, debounce,
+                                             max_mismatches, max_plies, orientation, variation_gap])
+    timeline = cache.read(timeline_path) if not retrack and not debug else None
+    games = None
+    if timeline is not None:
         try:
-            while True:
-                if has_frame_limit and frame_idx >= end_frame:
-                    break
-
-                is_sample = (frame_idx - start_frame) % frame_interval == 0
-                if not is_sample:
-                    if not cap.grab():
-                        break
-                    frame_idx += 1
-                    continue
-
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    break
-
-                sampled_frames += 1
-                pgn_progress()
-                timestamp_sec = frame_idx / native_fps
-
-                # 1. Detecção automática do tabuleiro (se não estiver fixado)
-                if current_bbox is None:
-                    detected_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
-                    yolo_calls += 1
-                    if detected_bbox is not None:
-                        current_bbox = detected_bbox
-                        last_sig = None
-                        last_raw_matrix = None
-                    else:
-                        frame_idx += 1
-                        continue
-
-                x, y, w, h = current_bbox
-                board_crop = frame[y : y + h, x : x + w]
-                if board_crop.size == 0:
-                    current_bbox = fixed_bbox
-                    frame_idx += 1
-                    continue
-
-                # 2. Fast frame-diff: pula inferência YOLO quando o tabuleiro está parado
-                sig = _crop_signature(board_crop)
-
-                if (
-                    last_sig is not None
-                    and last_raw_matrix is not None
-                    and float(np.mean(np.abs(sig - last_sig))) < motion_threshold
-                ):
-                    raw_matrix = last_raw_matrix
-                else:
-                    raw_matrix, piece_count = detector.detect_matrix(board_crop, flipped=False)
-                    yolo_calls += 1
-
-                    if piece_count < 4 and fixed_bbox is None:
-                        new_bbox = detector.detect_board_bbox(frame, board_conf=board_conf)
-                        yolo_calls += 1
-                        if new_bbox is None:
-                            current_bbox = None
-                            last_sig = None
-                            last_raw_matrix = None
-                            frame_idx += 1
-                            continue
-                        current_bbox = new_bbox
-                        x, y, w, h = current_bbox
-                        board_crop = frame[y : y + h, x : x + w]
-                        sig = _crop_signature(board_crop)
-                        raw_matrix, _ = detector.detect_matrix(board_crop, flipped=False)
-                        yolo_calls += 1
-
-                    last_sig = sig
-                    last_raw_matrix = raw_matrix
-
-                # 3. Atualiza o rastreador
-                tracker.step(
-                    raw_matrix, timestamp_sec, timestamp_formatter=format_timestamp
+            games = deserialize_games(timeline["games"])
+        except (KeyError, TypeError, ValueError):
+            timeline = None
+    interrupted = False
+    diagnostic = [] if debug else None
+    yolo_calls = 0
+    if games is None:
+        observations: list[Observation] = []
+        saved_detections = cache.read(detection_path)
+        detection_reused = False
+        if saved_detections is not None:
+            try:
+                observations = [Observation(**entry) for entry in saved_detections["observations"]]
+                detection_reused = True
+            except (KeyError, TypeError, ValueError):
+                pass
+        if not detection_reused:
+            detector = PieceDetector(model_path=resolved_model, conf=conf, verbose=False)
+            try:
+                yolo_calls = scan_video(
+                    video_path, detector, observations, bbox=fixed_bbox, fps=fps_sample,
+                    start=start_sec, end=end_sec, board_conf=board_conf,
+                    motion_threshold=motion_threshold,
                 )
-
-                frame_idx += 1
+                cache.write(detection_path, {
+                    "calls": yolo_calls, "observations": [asdict(obs) for obs in observations],
+                })
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                del detector
+                gc.collect()
+                import torch
+                torch.cuda.empty_cache()
+        sampled_frames = len(observations)
+        tracker = MoveTracker(
+            initial_fen=initial_fen, debounce_frames=debounce, max_mismatches=max_mismatches,
+            max_plies=max_plies, orientation=orientation, reject_ambiguous=True,
+        )
+        try:
+            track_observations(observations, tracker, debug=diagnostic, show_progress=detection_reused)
         except KeyboardInterrupt:
             interrupted = True
-            print("\nInterrompido pelo usuário (Ctrl+C). Salvando o PGN coletado até aqui...")
-        finally:
-            cap.release()
-
-    # YOLO is no longer needed; release its GPU allocations before loading both
-    # Qwen models, especially important on GPUs with limited VRAM.
-    del detector
-    gc.collect()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
-
-    # 5. Extração automática de comentários (legenda ou Qwen3-ASR)
-    tracker.games = group_nearby_game_variations(
-        tracker.games, max_gap_sec=variation_gap
-    )
-    valid_games = [g for g in tracker.games if g.move_count > 0]
+        games = group_nearby_game_variations(tracker.games, max_gap_sec=variation_gap)
+        recover_mates_seen_in_live_play(games, observations, max_plies)
+        if not interrupted:
+            cache.write(timeline_path, {"games": serialize_games(games), "frames": sampled_frames})
+    else:
+        sampled_frames = timeline["frames"]
+    if diagnostic is not None:
+        diagnostic_path = output_pgn.with_suffix(".diagnostico.json")
+        cache.write(diagnostic_path, {"frames": diagnostic, "timeline": serialize_games(games)})
+    valid_games = [game for game in games if game.move_count > 0]
     transcript_segments: list[TranscriptSegment] = []
     if extract_comments and not interrupted:
-        effective_end = end_sec
+        selected_model = asr_model
+        if asr_backend == "whisper" and selected_model == DEFAULT_ASR_MODEL:
+            selected_model = DEFAULT_WHISPER_MODEL
+        subtitle_identity = file_identity(effective_subtitles) if effective_subtitles and effective_subtitles.is_file() else None
+        transcript_cache_path = cache.path("transcript", [1, subtitle_identity, asr_backend, selected_model,
+                                                         language, asr_device, asr_dtype, start_sec, end_sec, event_title])
         try:
-            transcript_segments = extract_transcript(
-                video_path=video_path,
-                subtitle_path=effective_subtitles,
-                asr_model=(DEFAULT_WHISPER_MODEL if asr_backend == "whisper" and asr_model == DEFAULT_ASR_MODEL else asr_model),
-                backend=asr_backend,
-                language=language,
-                device=asr_device,
-                dtype=asr_dtype,
-                start_sec=start_sec,
-                end_sec=effective_end,
-                video_title=event_title,
-            )
+            cached_segments = cache.read(transcript_cache_path) if not retranscribe else None
+            if cached_segments is not None:
+                try:
+                    transcript_segments = [TranscriptSegment(**entry) for entry in cached_segments]
+                except (TypeError, ValueError):
+                    cached_segments = None
+            if cached_segments is None:
+                transcript_segments = extract_transcript(
+                    video_path=video_path, subtitle_path=effective_subtitles, asr_model=selected_model,
+                    backend=asr_backend, language=language, device=asr_device, dtype=asr_dtype,
+                    start_sec=start_sec, end_sec=end_sec, video_title=event_title,
+                )
+                cache.write(transcript_cache_path, [asdict(segment) for segment in transcript_segments])
         except TranscriptionInterrupted as exc:
             interrupted = True
             transcript_segments = exc.segments
@@ -291,7 +215,7 @@ def process_video(
                 partial_path = output_pgn.with_suffix(f".parcial-{suffix}.pgn")
                 suffix += 1
             export_games_pgn(
-                games=tracker.games,
+                games=games,
                 output_path=partial_path,
                 event_name=event_title,
             )
@@ -305,7 +229,7 @@ def process_video(
         save_transcript_srt(transcript_segments, transcript_path)
 
     saved_path = export_games_pgn(
-        games=tracker.games,
+        games=games,
         output_path=output_pgn,
         event_name=event_title,
         transcript_segments=transcript_segments,
@@ -315,16 +239,23 @@ def process_video(
 
     total_moves = sum(g.move_count for g in valid_games)
     possible_reviews = sum(g.review_of is not None for g in valid_games)
+    analyses = sum(g.activity == "analysis" for g in valid_games)
+    game_count = sum(g.activity == "game" for g in valid_games)
+    uncertain_count = len(valid_games) - possible_reviews - analyses - game_count
     status = "Parcial salvo" if interrupted else "Concluído"
     print(
         f"{status}! PGN salvo em: {saved_path} "
-        f"({len(valid_games) - possible_reviews} partida(s) ou análise(s), "
-        f"{possible_reviews} possível(is) revisão(ões), {total_moves} lance(s), "
+        f"({game_count} partida(s) detectada(s), {analyses} análise(s), "
+        f"{possible_reviews} possível(is) revisão(ões), {uncertain_count} sem classificação segura, "
+        f"{total_moves} lance(s), "
         f"{len(transcript_segments)} trechos de comentário, "
         f"{yolo_calls} inferências YOLO em {sampled_frames} frames amostrados)."
     )
     if transcript_segments:
         print(f"Transcrição salva em: {transcript_path}")
+    if diagnostic is not None:
+        save_debug_frames(video_path, output_pgn.with_suffix(".diagnostico"), games)
+        print(f"Diagnóstico salvo em: {diagnostic_path}")
     return saved_path
 
 
@@ -523,6 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=chess.STARTING_FEN,
         help="FEN inicial customizado caso o vídeo comece no meio de uma posição.",
     )
+    parser.add_argument("--retrack", action="store_true", help="Refaz o rastreamento com as detecções em cache.")
+    parser.add_argument("--retranscribe", action="store_true", help="Refaz a etapa de transcrição.")
+    parser.add_argument("--no-cache", action="store_true", help="Processa as etapas sem ler ou gravar cache.")
+    parser.add_argument("--debug", action="store_true", help="Salva diagnóstico das posições e capturas de pontos relevantes.")
     return parser
 
 
@@ -559,6 +494,10 @@ def main(argv: list[str] | None = None) -> None:
         comment_offset=args.comment_offset,
         max_comment_tail=args.max_comment_tail,
         output_dir=args.output_dir,
+        cache_dir=None if args.no_cache else Path(".cache/video2pgn"),
+        retrack=args.retrack,
+        retranscribe=args.retranscribe,
+        debug=args.debug,
     )
 
 

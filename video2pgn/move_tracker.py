@@ -64,6 +64,13 @@ def _changed_squares_match_flat(
     return True
 
 
+def _matches_destination(board: chess.Board, move: chess.Move, observed: list[str]) -> bool:
+    if board.is_castling(move) and board.chess960:
+        return True
+    piece = chess.Piece(move.promotion, board.turn) if move.promotion else board.piece_at(move.from_square)
+    return piece is not None and observed[move.to_square] == piece.symbol()
+
+
 @dataclass(frozen=True)
 class DetectedEvent:
     """Evento confirmado pelo rastreador (nova partida, lance ou retorno para variação)."""
@@ -94,6 +101,12 @@ class GameRecord:
     )
     analysis_timestamps: list[float] = field(default_factory=list)
     review_of: int | None = None
+    review_start: float | None = None
+    analysis_of: int | None = None
+    activity: str = "game_or_analysis"
+    opponent: str | None = None
+    evaluation_bar: bool = False
+    uncertain_intervals: list[tuple[float, float]] = field(default_factory=list)
 
 
 def _merge_pgn_tree(
@@ -143,10 +156,49 @@ def _shared_prefix(left: GameRecord, right: GameRecord) -> int:
 
 def mark_possible_reviews(games: list[GameRecord]) -> None:
     """Marca possíveis replays longos e acelerados, sem descartá-los."""
+    known_positions = []
+    for game in games:
+        history = {}
+        for node, ts in game.move_timeline:
+            if node.ply() >= 10:
+                key = " ".join(node.board().fen().split()[:4])
+                history.setdefault(key, ts)
+        known_positions.append(history)
+
     for index, game in enumerate(games):
-        game.review_of = None
+        if game.review_of is not None:
+            continue
+        if index and game.opponent and games[index - 1].opponent:
+            original = games[index - 1]
+            difference = (int(game.opponent, 16) ^ int(original.opponent, 16)).bit_count()
+            first_move = min((ts for _, ts in game.move_timeline), default=game.start_timestamp_sec)
+            previous_move = max((ts for _, ts in original.move_timeline), default=original.start_timestamp_sec)
+            next_game = games[index + 1] if index + 1 < len(games) else None
+            short_interlude = (
+                next_game is not None and next_game.opponent is not None
+                and 0 < next_game.start_timestamp_sec - game.start_timestamp_sec <= 75
+                and (int(game.opponent, 16) ^ int(next_game.opponent, 16)).bit_count() >= 20
+            )
+            supports_revisit = (
+                0 <= first_move - previous_move <= 90 and (
+                    game.evaluation_bar or _shared_prefix(original, game) >= 4
+                    or original.pgn_game.end().board().is_game_over()
+                )
+                or 0 <= first_move - previous_move <= 150 and short_interlude
+            )
+            if difference <= 16 and supports_revisit and original.flipped == game.flipped:
+                if _shared_prefix(original, game) >= 4:
+                    game.review_of = original.review_of or index
+                    game.review_start = first_move
+                    game.activity = "review"
+                else:
+                    game.analysis_of = original.review_of or index
+                    game.activity = "analysis"
+                continue
         current_moves = _mainline_moves(game)
         if len(current_moves) < 8 or len(game.move_timeline) < 2:
+            if game.pgn_game.end().board().is_game_over() and not game.evaluation_bar:
+                game.activity = "game"
             continue
         current_times = sorted(ts for _, ts in game.move_timeline)
         current_duration = current_times[-1] - current_times[0]
@@ -155,19 +207,43 @@ def mark_possible_reviews(games: list[GameRecord]) -> None:
             original_moves = _mainline_moves(original)
             if (
                 original.review_of is not None
-                or original.flipped != game.flipped
                 or original.initial_fen != game.initial_fen
                 or len(original.move_timeline) < 2
             ):
                 continue
             shared = _shared_prefix(original, game)
-            if shared < 8 or shared < 0.8 * min(len(original_moves), len(current_moves)):
+            matching_fraction = 0.65 if game.evaluation_bar else 0.8
+            if shared < 8 or shared < matching_fraction * min(len(original_moves), len(current_moves)):
                 continue
             original_times = sorted(ts for _, ts in original.move_timeline)
             original_duration = original_times[-1] - original_times[0]
             if original_duration > 0 and current_duration <= original_duration * 0.65:
                 game.review_of = original_index + 1
+                game.review_start = current_times[0]
+                game.activity = "review"
                 break
+        if game.review_of is None and game.evaluation_bar:
+            current_history = known_positions[index]
+            ranked = []
+            for original_index in range(index):
+                original = games[original_index]
+                if original.review_of is not None or original.activity == "analysis":
+                    continue
+                common = current_history.keys() & known_positions[original_index].keys()
+                if len(common) >= 4 and len(common) >= 0.18 * len(current_history):
+                    ranked.append((len(common), original_index, min(current_history[key] for key in common)))
+            ranked.sort(reverse=True)
+            if ranked and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
+                _, original_index, matched_at = ranked[0]
+                game.review_of = original_index + 1
+                game.review_start = current_times[0] if matched_at - current_times[0] <= 20 else matched_at
+                game.activity = "review"
+        if game.review_of is None and not game.evaluation_bar:
+            if (game.pgn_game.end().board().is_game_over()
+                or game.opponent and current_duration >= 45):
+                game.activity = "game"
+        elif game.review_of is None and len(game.analysis_timestamps) >= 2:
+            game.activity = "analysis"
 
 
 def group_nearby_game_variations(
@@ -181,6 +257,9 @@ def group_nearby_game_variations(
     grouped_games: list[GameRecord] = []
     last_activity_sec: dict[int, float] = {}
 
+    mark_possible_reviews([game for game in games if game.move_count > 0])
+    original_rounds = [game for game in games if game.move_count > 0]
+    targets: dict[int, GameRecord] = {}
     for game in games:
         if game.move_count <= 0:
             continue
@@ -193,6 +272,9 @@ def group_nearby_game_variations(
             target is not None
             and target.initial_fen == game.initial_fen
             and target.flipped == game.flipped
+            and target.review_of is None
+            and game.review_of is None
+            and game.activity == "analysis"
             and not target.pgn_game.end().board().is_game_over()
             and _shared_prefix(target, game) >= 4
             and 0
@@ -207,6 +289,7 @@ def group_nearby_game_variations(
                 for node, timestamp in game.move_timeline
             )
             target.analysis_timestamps.extend(game.analysis_timestamps)
+            target.uncertain_intervals.extend(game.uncertain_intervals)
 
             known_nodes = {id(node) for node, _ in target.visited_nodes}
             target.visited_nodes.extend(
@@ -219,12 +302,19 @@ def group_nearby_game_variations(
             last_activity_sec[id(target)] = max(
                 last_activity_sec[id(target)], game_end_sec
             )
+            targets[id(game)] = target
             continue
 
         grouped_games.append(game)
+        targets[id(game)] = game
         last_activity_sec[id(game)] = game_end_sec
 
-    mark_possible_reviews(grouped_games)
+    rounds = {id(game): index for index, game in enumerate(grouped_games, 1)}
+    for game in grouped_games:
+        if game.review_of is not None:
+            game.review_of = rounds[id(targets[id(original_rounds[game.review_of - 1])])]
+        if game.analysis_of is not None:
+            game.analysis_of = rounds[id(targets[id(original_rounds[game.analysis_of - 1])])]
     return grouped_games
 
 
@@ -243,6 +333,7 @@ class MoveTracker:
         orientation: str = "auto",  # "auto" | "white" | "black"
         allow_variations: bool = True,
         auto_split_games: bool = True,
+        reject_ambiguous: bool = False,
     ) -> None:
         if debounce_frames < 1:
             raise ValueError("debounce_frames deve ser >= 1.")
@@ -258,6 +349,8 @@ class MoveTracker:
         self.orientation = orientation
         self.allow_variations = allow_variations
         self.auto_split_games = auto_split_games
+        self.reject_ambiguous = reject_ambiguous
+        self.position_confirmed = False
 
         self._start_flat = board_to_flat(chess.Board(chess.STARTING_FEN))
         self._initial_flat = board_to_flat(chess.Board(initial_fen))
@@ -268,7 +361,7 @@ class MoveTracker:
         self._pending_key: tuple | None = None
         self._pending_count: int = 0
         self._pending_first_ts: float = 0.0
-        self._last_sequence_cache_key: tuple[int, tuple[str, ...]] | None = None
+        self._last_sequence_cache_key: tuple[int, tuple[str, ...], frozenset[int]] | None = None
         self._last_sequence_cache_result: (
             tuple[list[chess.Move], list[str], int] | None
         ) = None
@@ -319,16 +412,28 @@ class MoveTracker:
         self.current_game = record
         return record
 
+    def start_review(self, fen: str, flipped: bool, timestamp: float, original_round: int) -> None:
+        record = self._start_new_game(fen, flipped, timestamp)
+        record.activity = "review"
+        record.review_of = original_round
+        record.review_start = timestamp
+        record.evaluation_bar = True
+        self._reset_pending()
+        self.position_confirmed = True
+
     def _find_best_move_sequence(
         self,
         board: chess.Board,
         current_flat: list[str],
         observed_flat: list[str],
+        highlighted: frozenset[int] = frozenset(),
     ) -> tuple[list[chess.Move], list[str], int] | None:
         current_dist = flat_distance(current_flat, observed_flat)
 
-        best_1: tuple[int, chess.Move, str] | None = None
+        best_1: list[tuple[int, chess.Move, str]] = []
         for move in board.legal_moves:
+            if not _matches_destination(board, move, observed_flat):
+                continue
             san = board.san(move)
             board.push(move)
             next_flat = board_to_flat(board)
@@ -339,11 +444,18 @@ class MoveTracker:
 
             next_dist = flat_distance(next_flat, observed_flat)
             if next_dist <= self.max_mismatches and next_dist < current_dist:
-                if best_1 is None or next_dist < best_1[0]:
-                    best_1 = (next_dist, move, san)
+                best_1.append((next_dist, move, san))
 
-        if best_1 is not None:
-            return [best_1[1]], [best_1[2]], best_1[0]
+        if best_1:
+            ranked = sorted(best_1, key=lambda candidate: (
+                candidate[0], highlighted != {candidate[1].from_square, candidate[1].to_square}
+            ))
+            distance, move, san = ranked[0]
+            if (not self.reject_ambiguous or len(ranked) == 1 or ranked[1][0] > distance
+                or highlighted == {move.from_square, move.to_square}
+                and highlighted != {ranked[1][1].from_square, ranked[1][1].to_square}):
+                return [move], [san], distance
+            return None
 
         if self.max_plies < 2 or current_dist <= self.max_mismatches:
             return None
@@ -357,14 +469,26 @@ class MoveTracker:
 
         for depth in range(2, self.max_plies + 1):
             best: tuple[int, list[chess.Move], list[str]] | None = None
+            best_rank: tuple[int, bool] | None = None
+            ambiguous = False
+            remaining_candidates = 2500
+            exhausted = False
 
             def search(
                 remaining: int, moves: list[chess.Move], sans: list[str]
             ) -> None:
-                nonlocal best
+                nonlocal best, best_rank, ambiguous, remaining_candidates, exhausted
                 for move in list(board.legal_moves):
-                    if move.from_square not in changed_squares:
+                    if move.from_square not in changed_squares and not (
+                        remaining == 1 and move.from_square in highlighted
+                    ):
                         continue
+                    if remaining == 1 and not _matches_destination(board, move, observed_flat):
+                        continue
+                    if remaining_candidates <= 0:
+                        exhausted = True
+                        return
+                    remaining_candidates -= 1
 
                     san = board.san(move)
                     board.push(move)
@@ -377,18 +501,25 @@ class MoveTracker:
                             and _changed_squares_match_flat(
                                 current_flat, next_flat, observed_flat
                             )
-                            and (best is None or next_dist < best[0])
                         ):
-                            best = (next_dist, moves + [move], sans + [san])
+                            rank = (next_dist, highlighted != {move.from_square, move.to_square})
+                            if best_rank is None or rank < best_rank:
+                                best = (next_dist, moves + [move], sans + [san])
+                                best_rank = rank
+                                ambiguous = False
+                            elif rank == best_rank:
+                                ambiguous = True
                     else:
                         search(remaining - 1, moves + [move], sans + [san])
                     board.pop()
 
-                    if best is not None and best[0] == 0:
+                    if exhausted or (not self.reject_ambiguous and best is not None and best[0] == 0):
                         return
 
             search(depth, [], [])
             if best is not None:
+                if self.reject_ambiguous and (ambiguous or exhausted):
+                    return None
                 return best[1], best[2], best[0]
 
         return None
@@ -423,16 +554,48 @@ class MoveTracker:
         self._pending_count = 0
         self._pending_first_ts = 0.0
 
+    def _recover_forward_visit(
+        self, game: GameRecord, observed: list[str], timestamp: float,
+        highlighted: frozenset[int],
+    ) -> tuple[chess.pgn.GameNode, tuple[list[chess.Move], list[str], int]] | None:
+        candidates = {}
+        seen = set()
+        for node, visited_at in reversed(game.move_timeline[-12:]):
+            if timestamp - visited_at > 8:
+                break
+            if id(node) in seen or node.ply() <= game.current_node.ply():
+                continue
+            seen.add(id(node))
+            ancestor = node
+            while ancestor.ply() > game.current_node.ply():
+                ancestor = ancestor.parent
+            if ancestor is not game.current_node:
+                continue
+            board = node.board()
+            match = self._find_best_move_sequence(board, board_to_flat(board), observed, highlighted)
+            if match is not None and match[2] == 0:
+                line = tuple(board.move_stack + match[0])
+                if line not in candidates or node.ply() > candidates[line][0].ply():
+                    candidates[line] = (node, match)
+        if len(candidates) == 1:
+            return next(iter(candidates.values()))
+        return None
+
     def step(
         self,
         raw_matrix: list[list[str]],
         timestamp_sec: float,
         timestamp_formatter=None,
+        *,
+        highlights: list[int] | None = None,
+        opponent: str | None = None,
+        evaluation_bar: bool = False,
     ) -> list[DetectedEvent]:
         """
         Recebe a matriz 8x8 na orientação da tela (sem pré-inversão) e retorna uma lista
         de eventos confirmados (0, 1 ou 2 lances caso tenha recuperado 2-ply).
         """
+        self.position_confirmed = False
         if self.current_game is None:
             start_match = self._check_flat_match_with_orientation(
                 raw_matrix, self._initial_flat
@@ -445,6 +608,9 @@ class MoveTracker:
             ready, ts = self._accumulate_pending(("START_INITIAL", flipped), timestamp_sec)
             if ready:
                 rec = self._start_new_game(self.initial_fen, flipped, ts)
+                rec.opponent = opponent
+                rec.evaluation_bar = evaluation_bar
+                self.position_confirmed = True
                 return [
                     DetectedEvent(
                         kind="game_start",
@@ -456,27 +622,65 @@ class MoveTracker:
             return []
 
         game = self.current_game
+        if game.move_count == 0 and game.review_of is None:
+            reset = self._check_flat_match_with_orientation(raw_matrix, self._start_flat)
+            if reset is not None and reset[1] == 0 and reset[0] != game.flipped:
+                game.flipped = reset[0]
+                game.opponent = opponent
+                game.evaluation_bar = evaluation_bar
+                game.start_timestamp_sec = timestamp_sec
+                self._reset_pending()
+                self.position_confirmed = True
+                return [DetectedEvent(
+                    "game_start", game.game_index, timestamp_sec,
+                    orientation="black" if game.flipped else "white",
+                )]
         observed_mat = flip_matrix(raw_matrix) if game.flipped else raw_matrix
         observed_flat = matrix_to_flat(observed_mat)
         board = game.current_node.board()
         current_flat = board_to_flat(board)
         current_dist = flat_distance(current_flat, observed_flat)
+        game.evaluation_bar |= evaluation_bar
+        if game.opponent is None:
+            game.opponent = opponent
+        highlighted = frozenset(
+            ((7 - index % 8) if game.flipped else index % 8)
+            + 8 * ((index // 8) if game.flipped else (7 - index // 8))
+            for index in highlights or []
+        )
 
-        search_key = (id(game.current_node), tuple(observed_flat))
+        search_key = (id(game.current_node), tuple(observed_flat), highlighted)
         if search_key == self._last_sequence_cache_key:
             seq_match = self._last_sequence_cache_result
         else:
             seq_match = self._find_best_move_sequence(
-                board, current_flat, observed_flat
+                board, current_flat, observed_flat, highlighted
             )
             self._last_sequence_cache_key = search_key
             self._last_sequence_cache_result = seq_match
-        if seq_match is not None:
+        exact_navigation = (
+            self.allow_variations and current_dist > 0
+            and (seq_match is None or len(seq_match[0]) > 1 or seq_match[2] > 0)
+            and any(
+                node is not game.current_node and flat == observed_flat
+                for node, flat in game.visited_nodes[1:]
+            )
+        )
+        resumed_node = None
+        if self.reject_ambiguous and seq_match is None and current_dist > 0 and not exact_navigation:
+            recovery = self._recover_forward_visit(game, observed_flat, timestamp_sec, highlighted)
+            if recovery is not None:
+                resumed_node, seq_match = recovery
+        if seq_match is not None and not exact_navigation:
             moves, sans, _ = seq_match
-            key = ("MOVES", tuple(m.uci() for m in moves))
+            key = ("MOVES", id(resumed_node or game.current_node), tuple(m.uci() for m in moves))
             ready, ts = self._accumulate_pending(key, timestamp_sec)
             if ready:
+                self.position_confirmed = True
                 events: list[DetectedEvent] = []
+                if resumed_node is not None:
+                    game.current_node = resumed_node
+                    events.append(DetectedEvent("position_recovered", game.game_index, ts))
                 for move, san in zip(moves, sans):
                     existing_child = (
                         game.current_node.variation(move)
@@ -498,7 +702,7 @@ class MoveTracker:
                         game.visited_nodes.append(
                             (next_node, board_to_flat(next_node.board()))
                         )
-                        game.move_timeline.append((next_node, ts))
+                    game.move_timeline.append((game.current_node, ts))
                     events.append(
                         DetectedEvent(
                             kind="move",
@@ -511,7 +715,8 @@ class MoveTracker:
                 return events
             return []
 
-        if current_dist <= self.max_mismatches:
+        if current_dist <= self.max_mismatches and not exact_navigation:
+            self.position_confirmed = True
             self._reset_pending()
             return []
 
@@ -524,6 +729,9 @@ class MoveTracker:
                 ready, ts = self._accumulate_pending(("NEW_GAME", flipped), timestamp_sec)
                 if ready:
                     rec = self._start_new_game(chess.STARTING_FEN, flipped, ts)
+                    rec.opponent = opponent
+                    rec.evaluation_bar = evaluation_bar
+                    self.position_confirmed = True
                     return [
                         DetectedEvent(
                             kind="game_start",
@@ -535,11 +743,19 @@ class MoveTracker:
                 return []
 
         if self.allow_variations and game.move_count >= 1:
-            back_idx = self._find_backtrack_node_index(game, observed_flat)
+            back_idx = next(
+                (index for index in range(len(game.visited_nodes) - 1, -1, -1)
+                 if game.visited_nodes[index][1] == observed_flat
+                 and game.visited_nodes[index][0] is not game.current_node),
+                None,
+            )
+            if back_idx is None and not self.reject_ambiguous:
+                back_idx = self._find_backtrack_node_index(game, observed_flat)
             if back_idx is not None:
                 ready, ts = self._accumulate_pending(("BACKTRACK", back_idx), timestamp_sec)
                 if ready:
                     game.current_node = game.visited_nodes[back_idx][0]
+                    self.position_confirmed = True
                     game.analysis_timestamps.append(ts)
                     game.move_timeline.append((game.current_node, ts))
                     return [

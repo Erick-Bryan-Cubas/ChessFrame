@@ -106,20 +106,57 @@ def align_transcript_to_games(
         return 0
 
     if max_tail_sec is None:
-        anchors = sorted(
-            [(g.start_timestamp_sec, g.pgn_game) for g in non_empty_games]
-            + [(ts, node) for g in non_empty_games for node, ts in g.move_timeline],
-            key=lambda item: item[0],
-        )
-        times = [ts - comment_offset_sec for ts, _ in anchors]
-        grouped: dict[int, tuple[object, list[str]]] = {}
+        anchors = []
+        for record in non_empty_games:
+            root = record.pgn_game
+            original_nodes = {}
+            if record.review_of is not None and 1 <= record.review_of <= len(non_empty_games):
+                original = non_empty_games[record.review_of - 1]
+                stack = [original.pgn_game]
+                while stack:
+                    node = stack.pop()
+                    position = " ".join(node.board().fen().split()[:4])
+                    original_nodes.setdefault(position, []).append(node)
+                    stack.extend(node.variations)
+            anchors.append((record.start_timestamp_sec, root, record, "Análise" if record.activity == "analysis" else ""))
+            visits = {}
+            for node, _ in record.move_timeline:
+                visits[id(node)] = visits.get(id(node), 0) + 1
+            for node, ts in record.move_timeline:
+                label = ""
+                target = node
+                if record.review_of is not None and (record.review_start is None or ts >= record.review_start):
+                    position = " ".join(node.board().fen().split()[:4])
+                    matches = original_nodes.get(position, [])
+                    if len(matches) == 1:
+                        target = matches[0]
+                    label = "Revisão"
+                elif record.activity == "analysis":
+                    label = "Análise"
+                elif ts in record.analysis_timestamps or visits[id(node)] > 1:
+                    label = "Análise" if ts in record.analysis_timestamps else "Posição exibida"
+                anchors.append((ts, target, record, label))
+        anchors.sort(key=lambda item: item[0])
+        times = [ts - comment_offset_sec for ts, _, _, _ in anchors]
+        grouped = {}
         for seg in sorted(segments, key=lambda s: (s.start, s.end)):
             index = max(0, bisect_right(times, seg.midpoint) - 1)
-            node = anchors[index][1]
-            grouped.setdefault(id(node), (node, []))[1].append(seg.text)
-        for node, chunks in grouped.values():
-            append_pgn_comment(node, join_transcript_chunks(chunks))
-        return len(grouped)
+            ts, node, record, label = anchors[index]
+            gap = next((start for start, end in record.uncertain_intervals
+                        if start <= seg.midpoint < end), None)
+            if gap is None and record.review_start is not None and seg.midpoint < record.review_start - comment_offset_sec:
+                if record.review_start - record.start_timestamp_sec > 20:
+                    gap = record.start_timestamp_sec
+            if gap is not None:
+                label, ts, node = "Posição indeterminada", gap, record.pgn_game
+            key = (id(node), ts, label)
+            grouped.setdefault(key, (node, []))[1].append(seg.text)
+        for (_, ts, label), (node, chunks) in grouped.items():
+            comment = join_transcript_chunks(chunks)
+            if label:
+                comment = f"[{format_timestamp(ts)}] {label} | {comment}"
+            append_pgn_comment(node, comment)
+        return len({id(node) for node, _ in grouped.values()})
 
     windows: list[tuple[float, float, object]] = []
     for g_idx, record in enumerate(non_empty_games):
@@ -191,11 +228,19 @@ def export_games_pgn(
         pgn_game = record.pgn_game
         pgn_game.headers["Event"] = event_name
         pgn_game.headers["Round"] = str(idx)
+        if record.activity == "game" and pgn_game.headers.get("Result", "*") == "*":
+            outcome = pgn_game.end().board().outcome()
+            if outcome is not None:
+                pgn_game.headers["Result"] = outcome.result()
         if record.review_of is not None:
             pgn_game.headers["Video2PGNType"] = "possible_review"
             pgn_game.headers["Video2PGNReviewOf"] = str(record.review_of)
+            if record.review_start is not None:
+                pgn_game.headers["Video2PGNReviewAt"] = format_timestamp(record.review_start)
         else:
-            pgn_game.headers["Video2PGNType"] = "game_or_analysis"
+            pgn_game.headers["Video2PGNType"] = record.activity
+            if record.analysis_of is not None:
+                pgn_game.headers["Video2PGNAnalysisOf"] = str(record.analysis_of)
         if record.analysis_timestamps:
             pgn_game.headers["Video2PGNAnalysisAt"] = ", ".join(
                 format_timestamp(ts) for ts in record.analysis_timestamps

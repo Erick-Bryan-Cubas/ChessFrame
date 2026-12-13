@@ -170,6 +170,8 @@ def detections_to_matrix(
     board_h: int,
     confidences: np.ndarray | None = None,
     flipped: bool = False,
+    *,
+    square_confidences: list[list[float]] | None = None,
 ) -> tuple[list[list[str]], int]:
     """
     Converte detecções (xyxy + class_id) dentro do recorte do tabuleiro
@@ -213,6 +215,8 @@ def detections_to_matrix(
             matrix[row][col] = fen_symbol
 
     piece_count = sum(1 for r in matrix for cell in r if cell != ".")
+    if square_confidences is not None:
+        square_confidences[:] = best_conf
     return matrix, piece_count
 
 
@@ -270,7 +274,8 @@ class PieceDetector:
         )
 
     def detect_matrix(
-        self, board_crop: np.ndarray, flipped: bool = False
+        self, board_crop: np.ndarray, flipped: bool = False, *,
+        square_confidences: list[list[float]] | None = None,
     ) -> tuple[list[list[str]], int]:
         """Executa inferência no recorte do tabuleiro e retorna (matriz 8x8, qtd_pecas)."""
         board_h, board_w = board_crop.shape[:2]
@@ -298,4 +303,5 @@ class PieceDetector:
             board_h=board_h,
             confidences=confs,
             flipped=flipped,
+            square_confidences=square_confidences,
         )

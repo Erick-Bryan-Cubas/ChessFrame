@@ -292,6 +292,88 @@ def test_group_nearby_games_does_not_merge_short_matching_openings() -> None:
     assert len(original.move_timeline) == 3
 
 
+def test_review_and_uncertain_speech_survive_timeline_cache(tmp_path: Path) -> None:
+    from video2pgn.tracking import deserialize_games, serialize_games
+
+    sans = ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6"]
+    original = MoveTracker()
+    replay = MoveTracker()
+    for tracker, start, spacing, flipped in (
+        (original, 0, 9, False), (replay, 180, 1, True)
+    ):
+        for ply in range(len(sans) + 1):
+            tracker.step(_matrix_after(sans[:ply], flipped), start + spacing * ply, format_timestamp)
+    original.games[0].uncertain_intervals.append((85, 175))
+
+    games = group_nearby_game_variations(original.games + replay.games)
+    cached = deserialize_games(serialize_games(games))
+    assert cached[1].review_of == 1
+    assert cached[1].review_start == 181
+
+    pgn = export_games_pgn(
+        cached, tmp_path / "review.pgn", comment_offset_sec=0,
+        transcript_segments=[
+            TranscriptSegment(9, 9.4, "Comentário durante o lance"),
+            TranscriptSegment(105, 105.4, "Explicação com tabuleiro indeterminado"),
+            TranscriptSegment(181, 181.4, "Comentário durante a revisão"),
+        ],
+    )
+    with pgn.open(encoding="utf-8") as file:
+        original_pgn = chess.pgn.read_game(file)
+        review_pgn = chess.pgn.read_game(file)
+    assert original_pgn is not None and review_pgn is not None
+    assert review_pgn.headers["Video2PGNReviewOf"] == "1"
+    assert "Posição indeterminada | Explicação" in str(original_pgn)
+    assert "Revisão | Comentário durante a revisão" in str(original_pgn.next())
+    assert "Comentário durante a revisão" not in str(review_pgn)
+
+
+def test_srt_keeps_repeated_words_from_word_timed_transcript(tmp_path: Path) -> None:
+    from video2pgn.transcriber import save_transcript_srt
+
+    words = [TranscriptSegment(5, 5.5, "sim"), TranscriptSegment(5.5, 6, "sim")]
+    assert parse_subtitle_file(save_transcript_srt(words, tmp_path / "aula.srt")) == words
+
+
+def test_tracking_does_not_turn_an_animation_into_a_legal_half_move() -> None:
+    from video2pgn.observations import Observation
+    from video2pgn.tracking import track_observations
+
+    tracker = MoveTracker(reject_ambiguous=True)
+    observations = [
+        Observation(time, "".join(map("".join, _matrix_after(sans))), [], [])
+        for time, sans in [(0, []), (0.5, []), (1, ["e3"]), (1.13, ["e4"]),
+                           (1.4, ["e4"]), (2, ["e4", "e5"]), (2.5, ["e4", "e5"])]
+    ]
+    track_observations(observations, tracker)
+    assert [node.san() for node in tracker.games[0].pgn_game.mainline()] == ["e4", "e5"]
+
+
+def test_review_can_recover_mate_only_if_it_was_also_seen_live() -> None:
+    from video2pgn.observations import Observation
+    from video2pgn.review_recovery import recover_mates_seen_in_live_play
+
+    sans = ["f3", "e5", "g4", "Qh4#"]
+    original = MoveTracker()
+    review = MoveTracker()
+    for tracker, count, start in [(original, 2, 0), (review, 4, 60)]:
+        for ply in range(count + 1):
+            tracker.step(_matrix_after(sans[:ply]), start + ply, format_timestamp)
+    original.games[0].activity = "game"
+    review.games[0].review_of = 1
+    records = original.games + review.games
+    mate_layout = "".join(map("".join, _matrix_after(sans)))
+    review_only = [Observation(t, mate_layout, [], []) for t in [64, 65]]
+    recover_mates_seen_in_live_play(records, review_only, max_plies=2)
+    assert original.games[0].move_count == 2
+
+    live = [Observation(t, mate_layout, [], []) for t in [10, 11]]
+    recover_mates_seen_in_live_play(records, live + review_only, max_plies=2)
+    assert original.games[0].move_count == 4
+    assert original.games[0].pgn_game.end().board().is_checkmate()
+    assert original.games[0].move_timeline[-1][1] == 10
+
+
 def test_extract_board_bbox_ignores_tiny_false_boards() -> None:
     boxes = np.array(
         [
