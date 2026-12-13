@@ -4,6 +4,7 @@ import argparse
 import gc
 from dataclasses import asdict
 from pathlib import Path
+import re
 import chess
 import cv2
 
@@ -17,6 +18,7 @@ from .puzzles import Puzzle, detect_puzzles, export_puzzles
 from .review_recovery import recover_mates_seen_in_live_play
 from .tracking import deserialize_games, save_debug_frames, serialize_games, track_observations
 from .transcriber import (
+    DEFAULT_ASR_BACKEND,
     DEFAULT_LANGUAGE,
     DEFAULT_ASR_DEVICE,
     DEFAULT_ASR_DTYPE,
@@ -83,8 +85,8 @@ def process_video(
     auto_download: bool = True,
     extract_comments: bool = True,
     subtitles_path: Path | None = None,
-    asr_model: str = DEFAULT_ASR_MODEL,
-    asr_backend: str = "qwen",
+    asr_model: str = DEFAULT_WHISPER_MODEL,
+    asr_backend: str = DEFAULT_ASR_BACKEND,
     language: str | None = DEFAULT_LANGUAGE,
     asr_device: str = DEFAULT_ASR_DEVICE,
     asr_dtype: str = DEFAULT_ASR_DTYPE,
@@ -97,6 +99,7 @@ def process_video(
     debug: bool = False,
     mode: str = "auto",
     puzzle_turn: str | None = None,
+    test_tag: bool = True,
 ) -> Path:
     """Extrai partidas, puzzles e transcrição de um vídeo."""
     if mode not in ("auto", "games", "puzzles") or puzzle_turn not in (None, "white", "black"):
@@ -112,7 +115,21 @@ def process_video(
 
     resolved_model = ensure_model_weights(model_path, auto_download=auto_download)
 
+    selected_asr_model = _resolve_asr_model(asr_backend, asr_model)
+    model_headers: dict[str, str] | None = None
+    puzzle_metadata: dict[str, object] | None = None
+    explicit_output = output_pgn is not None
     output_pgn = resolve_output_path(event_title, output_pgn, output_dir)
+    if test_tag:
+        file_tag, model_headers, puzzle_metadata = build_test_tag_metadata(
+            resolved_model,
+            extract_comments=extract_comments,
+            subtitles_path=effective_subtitles,
+            asr_backend=asr_backend,
+            asr_model=selected_asr_model,
+        )
+        if not explicit_output:
+            output_pgn = apply_filename_tag(output_pgn, file_tag)
 
     fixed_bbox: tuple[int, int, int, int] | None = bbox
     if select_roi:
@@ -209,13 +226,14 @@ def process_video(
     valid_games = [game for game in games if game.move_count > 0]
     manifest = None
     if mode != "games" and (puzzles or mode == "puzzles" or output_pgn.with_suffix(".puzzles.json").exists()):
-        manifest = export_puzzles(puzzles, output_pgn, event_title)
+        manifest = export_puzzles(
+            puzzles, output_pgn, event_title,
+            extra_headers=model_headers, metadata=puzzle_metadata,
+        )
     write_games = mode == "games" or (mode == "auto" and (valid_games or not puzzles))
     transcript_segments: list[TranscriptSegment] = []
     if extract_comments and not interrupted:
-        selected_model = asr_model
-        if asr_backend == "whisper" and selected_model == DEFAULT_ASR_MODEL:
-            selected_model = DEFAULT_WHISPER_MODEL
+        selected_model = selected_asr_model
         subtitle_identity = file_identity(effective_subtitles) if effective_subtitles and effective_subtitles.is_file() else None
         transcript_cache_path = cache.path("transcript", [1, subtitle_identity, asr_backend, selected_model,
                                                          language, asr_device, asr_dtype, start_sec, end_sec, event_title])
@@ -256,6 +274,7 @@ def process_video(
                 games=games,
                 output_path=partial_path,
                 event_name=event_title,
+                extra_headers=model_headers,
             )
             print(f"Falha na transcrição. Lances salvos em: {partial_path}")
             raise
@@ -275,6 +294,7 @@ def process_video(
             transcript_segments=transcript_segments,
             comment_offset_sec=comment_offset,
             max_tail_sec=max_comment_tail,
+            extra_headers=model_headers,
         )
 
     total_moves = sum(g.move_count for g in valid_games)
@@ -302,6 +322,56 @@ def process_video(
         print(f"Diagnóstico salvo em: {diagnostic_path}")
     assert saved_path is not None
     return saved_path
+
+
+def _resolve_asr_model(asr_backend: str, asr_model: str) -> str:
+    if asr_backend == "whisper" and asr_model == DEFAULT_ASR_MODEL:
+        return DEFAULT_WHISPER_MODEL
+    if asr_backend == "qwen" and asr_model == DEFAULT_WHISPER_MODEL:
+        return DEFAULT_ASR_MODEL
+    return asr_model
+
+
+def _sanitize_filename_tag(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
+    return cleaned.strip("-.") or "model"
+
+
+def build_test_tag_metadata(
+    vision_model: Path,
+    *,
+    extract_comments: bool,
+    subtitles_path: Path | None,
+    asr_backend: str,
+    asr_model: str,
+) -> tuple[str, dict[str, str], dict[str, object]]:
+    """Monta a tag de teste com os modelos usados para nomes de arquivo e cabeçalhos."""
+    vision_name = vision_model.name
+    if not extract_comments:
+        asr_label = "none"
+        file_tag = _sanitize_filename_tag(f"yolo-{vision_model.stem}")
+    elif subtitles_path is not None:
+        asr_label = f"subtitles:{subtitles_path.name}"
+        file_tag = _sanitize_filename_tag(f"subtitles-yolo-{vision_model.stem}")
+    else:
+        asr_label = f"{asr_backend}/{asr_model}"
+        short_model = asr_model.rsplit("/", 1)[-1]
+        file_tag = _sanitize_filename_tag(f"{asr_backend}-{short_model}")
+    headers = {
+        "ChessFrameTestTag": file_tag,
+        "ChessFrameVisionModel": vision_name,
+        "ChessFrameASRModel": asr_label,
+    }
+    metadata: dict[str, object] = {
+        "test_tag": file_tag,
+        "models": {"vision": vision_name, "asr": asr_label},
+    }
+    return file_tag, headers, metadata
+
+
+def apply_filename_tag(path: Path, tag: str) -> Path:
+    """Anexa a tag ao nome base do arquivo preservando a extensão."""
+    return path.with_name(f"{path.stem}-{tag}{path.suffix}")
 
 
 def resolve_output_path(
@@ -366,21 +436,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--subtitles",
         type=Path,
         default=None,
-        help="Opcional: arquivo de legenda .vtt/.srt para extrair comentários sem rodar Qwen3-ASR.",
+        help="Opcional: arquivo de legenda .vtt/.srt para extrair comentários sem rodar transcrição.",
     )
     parser.add_argument(
         "--asr-backend",
-        choices=("qwen", "whisper"),
-        default="qwen",
-        help="Motor de transcrição: qwen (padrão) ou whisper.",
+        choices=("whisper", "qwen"),
+        default=DEFAULT_ASR_BACKEND,
+        help="Motor de transcrição: whisper (padrão) ou qwen.",
     )
     parser.add_argument(
         "--asr-model",
         "--whisper-model",
         dest="asr_model",
         type=str,
-        default=DEFAULT_ASR_MODEL,
-        help=f"Modelo ASR (padrão: {DEFAULT_ASR_MODEL} para qwen; {DEFAULT_WHISPER_MODEL} para whisper).",
+        default=DEFAULT_WHISPER_MODEL,
+        help=f"Modelo ASR (padrão: {DEFAULT_WHISPER_MODEL} para whisper; {DEFAULT_ASR_MODEL} para qwen).",
     )
     parser.add_argument(
         "--language",
@@ -511,6 +581,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retranscribe", action="store_true", help="Refaz a etapa de transcrição.")
     parser.add_argument("--no-cache", action="store_true", help="Processa as etapas sem ler ou gravar cache.")
     parser.add_argument("--debug", action="store_true", help="Salva diagnóstico das posições e capturas de pontos relevantes.")
+    parser.add_argument(
+        "--test-tag",
+        "--tag-teste",
+        dest="test_tag",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Inclui o nome do modelo usado nos arquivos exportados e nos cabeçalhos PGN/JSON (padrão: ativo; use --no-test-tag para desativar).",
+    )
     return parser
 
 
@@ -553,6 +631,7 @@ def main(argv: list[str] | None = None) -> None:
         debug=args.debug,
         mode=args.mode,
         puzzle_turn=args.puzzle_turn,
+        test_tag=args.test_tag,
     )
 
 

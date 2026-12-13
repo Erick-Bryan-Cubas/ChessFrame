@@ -220,6 +220,7 @@ def export_games_pgn(
     transcript_segments: list[TranscriptSegment] | None = None,
     comment_offset_sec: float = 1.5,
     max_tail_sec: float | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Path:
     """Exporta partidas (com variações, timestamps e comentários falados) em um único .pgn."""
     non_empty_games = [g for g in games if g.move_count > 0]
@@ -248,6 +249,9 @@ def export_games_pgn(
         for field in ("Type", "ReviewOf", "ReviewAt", "AnalysisOf", "AnalysisAt"):
             if f"Video2PGN{field}" in pgn_game.headers:
                 pgn_game.headers[f"ChessFrame{field}"] = pgn_game.headers[f"Video2PGN{field}"]
+        if extra_headers:
+            for key, value in extra_headers.items():
+                pgn_game.headers[key] = value
         if not has_pgn_comment(pgn_game):
             orient = "Pretas embaixo" if record.flipped else "Brancas embaixo"
             append_pgn_comment(

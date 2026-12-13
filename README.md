@@ -24,18 +24,17 @@ A Python CLI that extracts games, puzzle positions, and commentary from local ch
 
 Model inference and transcription require CUDA.
 
-Audio transcription uses Qwen3-ASR-0.6B with its ForcedAligner to keep spoken comments aligned to
-chess moves. The first run downloads both model weights. ASR and alignment inference use CUDA, with
-automatic language detection by default. Audio/video decoding and other data preparation may still
-use the CPU. Transcripts may still contain recognition errors.
+Audio transcription uses faster-whisper (`large-v3-turbo`) by default on CUDA, with word-level
+timestamps and automatic language detection. The first run downloads the model weights.
+Audio/video decoding and other data preparation may still use the CPU. Transcripts may still
+contain recognition errors.
 
-For an alternative multilingual model, select faster-whisper with
-`--asr-backend whisper`. It defaults to `large-v3-turbo`; select a different
-CTranslate2-compatible Whisper model with `--asr-model`. Both backends use CUDA.
-For example:
+For an alternative multilingual model, select Qwen3-ASR-0.6B with `--asr-backend qwen` (which also
+uses its ForcedAligner on CUDA), or choose a different CTranslate2-compatible Whisper model with
+`--asr-model`. For example:
 
 ```bash
-chessframe "path/to/game.mp4" --asr-backend whisper --language pt
+chessframe "path/to/game.mp4" --asr-backend qwen --language pt
 ```
 
 The complete recognized transcript is saved beside the PGN as
@@ -111,6 +110,7 @@ when their settings match.
 - `--retranscribe` refreshes the transcript using the selected source.
 - `--no-cache` runs without reading or writing the cache.
 - `--debug` writes a JSON diagnostic and frame captures beside the output PGN.
+- `--test-tag` / `--no-test-tag` (enabled by default; alias `--tag-teste`) appends the model name to default exported filenames and records the vision/ASR models in the PGN headers and `.puzzles.json` manifest.
 
 To reuse a previously generated SRT, pass it with `--subtitles`.
 

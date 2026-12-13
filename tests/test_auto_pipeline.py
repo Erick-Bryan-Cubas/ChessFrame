@@ -37,7 +37,8 @@ def test_cli_defaults_to_automatic_language_and_gpu() -> None:
 
     assert args.mode == "auto"
     assert args.language is None
-    assert args.asr_model == "Qwen/Qwen3-ASR-0.6B"
+    assert args.asr_backend == "whisper"
+    assert args.asr_model == "large-v3-turbo"
     assert args.asr_device == "cuda"
     assert args.asr_dtype == "float16"
     assert args.end is None
@@ -531,3 +532,75 @@ def test_register_windows_cuda_dll_directories(tmp_path: Path, monkeypatch) -> N
     transcriber._register_windows_cuda_dll_directories()
 
     assert set(registered) == {str(cublas_bin), str(cudnn_bin)}
+
+
+def test_test_tag_formats_filenames_and_headers(tmp_path: Path) -> None:
+    import json
+    from chessframe.cli import apply_filename_tag, build_test_tag_metadata
+    from chessframe.puzzles import Puzzle, export_puzzles
+
+    args = build_parser().parse_args(["video.mp4"])
+    assert args.test_tag is True
+    assert build_parser().parse_args(["video.mp4", "--test-tag"]).test_tag is True
+    assert build_parser().parse_args(["video.mp4", "--tag-teste"]).test_tag is True
+    assert build_parser().parse_args(["video.mp4", "--no-test-tag"]).test_tag is False
+
+    tag, headers, metadata = build_test_tag_metadata(
+        Path("models/chess_pieces_yolo.pt"),
+        extract_comments=True,
+        subtitles_path=None,
+        asr_backend="whisper",
+        asr_model="large-v3-turbo",
+    )
+    assert tag == "whisper-large-v3-turbo"
+    assert headers["ChessFrameTestTag"] == "whisper-large-v3-turbo"
+    assert headers["ChessFrameVisionModel"] == "chess_pieces_yolo.pt"
+    assert headers["ChessFrameASRModel"] == "whisper/large-v3-turbo"
+
+    tagged_pgn = apply_filename_tag(tmp_path / "aula.pgn", tag)
+    assert tagged_pgn.name == "aula-whisper-large-v3-turbo.pgn"
+    assert tagged_pgn.with_suffix(".transcricao.srt").name == "aula-whisper-large-v3-turbo.transcricao.srt"
+
+    tracker = MoveTracker()
+    for ply in range(3):
+        tracker.step(_matrix_after(["e4", "e5"][:ply]), float(ply), format_timestamp)
+    export_games_pgn(tracker.games, tagged_pgn, extra_headers=headers)
+    with tagged_pgn.open(encoding="utf-8") as file:
+        exported = chess.pgn.read_game(file)
+    assert exported is not None
+    assert exported.headers["ChessFrameTestTag"] == "whisper-large-v3-turbo"
+    assert exported.headers["ChessFrameVisionModel"] == "chess_pieces_yolo.pt"
+    assert exported.headers["ChessFrameASRModel"] == "whisper/large-v3-turbo"
+
+    puzzle = Puzzle(
+        timestamp=10.0,
+        end=15.0,
+        status="detected",
+        possibilities=[],
+        fen="6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1",
+        solution=[("e1e8", 12.0)],
+    )
+    manifest_path = export_puzzles(
+        [puzzle], tagged_pgn, "aula", extra_headers=headers, metadata=metadata
+    )
+    assert manifest_path.name == "aula-whisper-large-v3-turbo.puzzles.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest_data["test_tag"] == "whisper-large-v3-turbo"
+    assert manifest_data["models"] == {
+        "vision": "chess_pieces_yolo.pt",
+        "asr": "whisper/large-v3-turbo",
+    }
+    with tagged_pgn.with_suffix(".puzzles.pgn").open(encoding="utf-8") as file:
+        puzzle_game = chess.pgn.read_game(file)
+    assert puzzle_game is not None
+    assert puzzle_game.headers["ChessFrameASRModel"] == "whisper/large-v3-turbo"
+
+    qwen_tag, qwen_headers, _ = build_test_tag_metadata(
+        Path("models/chess_pieces_yolo.pt"),
+        extract_comments=True,
+        subtitles_path=None,
+        asr_backend="qwen",
+        asr_model="Qwen/Qwen3-ASR-0.6B",
+    )
+    assert qwen_tag == "qwen-Qwen3-ASR-0.6B"
+    assert qwen_headers["ChessFrameASRModel"] == "qwen/Qwen/Qwen3-ASR-0.6B"

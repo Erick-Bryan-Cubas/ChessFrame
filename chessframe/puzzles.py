@@ -259,7 +259,14 @@ def detect_puzzles(
     return puzzles
 
 
-def export_puzzles(puzzles: list[Puzzle], output: Path, event: str) -> Path:
+def export_puzzles(
+    puzzles: list[Puzzle],
+    output: Path,
+    event: str,
+    *,
+    extra_headers: dict[str, str] | None = None,
+    metadata: dict[str, object] | None = None,
+) -> Path:
     """Write the manifest and available FENs and demonstrated solutions."""
     manifest = output.with_suffix(".puzzles.json")
     fen_path = output.with_suffix(".puzzles.fen")
@@ -282,6 +289,9 @@ def export_puzzles(puzzles: list[Puzzle], output: Path, event: str) -> Path:
                 game.headers["Round"] = str(index)
                 game.headers["ChessFrameType"] = "puzzle_solution"
                 game.headers["ChessFrameAt"] = format_timestamp(puzzle.timestamp)
+                if extra_headers:
+                    for key, value in extra_headers.items():
+                        game.headers[key] = value
                 node: chess.pgn.GameNode = game
                 for uci, ts in puzzle.solution:
                     node = node.add_variation(chess.Move.from_uci(uci))
@@ -292,8 +302,11 @@ def export_puzzles(puzzles: list[Puzzle], output: Path, event: str) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     PipelineCache.write_text(fen_path, "\n".join(fens) + ("\n" if fens else ""))
     PipelineCache.write_text(pgn_path, "\n\n".join(solutions) + ("\n" if solutions else ""))
-    PipelineCache.write(manifest, {
+    manifest_payload: dict[str, object] = {
         "schema": 1, "timestamp_unit": "seconds", "fen_counters": "0 1",
         "puzzles": entries,
-    })
+    }
+    if metadata:
+        manifest_payload.update(metadata)
+    PipelineCache.write(manifest, manifest_payload)
     return manifest

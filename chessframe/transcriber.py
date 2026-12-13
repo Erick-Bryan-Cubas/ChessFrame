@@ -13,6 +13,7 @@ from alive_progress import alive_bar
 
 
 DEFAULT_LANGUAGE: str | None = None
+DEFAULT_ASR_BACKEND = "whisper"
 DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B"
 DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 DEFAULT_ASR_DEVICE = "cuda"
@@ -558,16 +559,16 @@ def transcribe_with_whisper(
 def extract_transcript(
     video_path: Path,
     subtitle_path: Path | None = None,
-    asr_model: str = DEFAULT_ASR_MODEL,
+    asr_model: str | None = None,
     language: str | None = DEFAULT_LANGUAGE,
     device: str = DEFAULT_ASR_DEVICE,
     dtype: str = DEFAULT_ASR_DTYPE,
     start_sec: float = 0.0,
     end_sec: float | None = None,
     video_title: str | None = None,
-    backend: str = "qwen",
+    backend: str = DEFAULT_ASR_BACKEND,
 ) -> list[TranscriptSegment]:
-    """Obtém a transcrição via legenda (.vtt/.srt) ou Qwen3-ASR."""
+    """Obtém a transcrição via legenda (.vtt/.srt), faster-whisper ou Qwen3-ASR."""
     if device != "cuda":
         raise ValueError("A transcrição aceita exclusivamente device='cuda'; CPU e auto estão desativados.")
 
@@ -582,15 +583,15 @@ def extract_transcript(
 
     if backend == "whisper":
         return transcribe_with_whisper(
-            video_path, model_name=asr_model, language=language, device=device,
-            dtype=dtype, start_sec=start_sec, end_sec=end_sec,
+            video_path, model_name=asr_model or DEFAULT_WHISPER_MODEL, language=language,
+            device=device, dtype=dtype, start_sec=start_sec, end_sec=end_sec,
         )
     if backend != "qwen":
         raise ValueError(f"Backend de transcrição desconhecido: {backend}")
 
     return transcribe_video_audio(
         video_path=video_path,
-        model_name=asr_model,
+        model_name=asr_model or DEFAULT_ASR_MODEL,
         language=language,
         device=device,
         dtype=dtype,
