@@ -27,6 +27,14 @@ def sanitize_pgn_text(text: str) -> str:
     return re.sub(r"\s+", " ", safe).strip()
 
 
+def join_transcript_chunks(chunks: list[str]) -> str:
+    """Junta palavras do ASR sem espaços antes de pontuação ou hífens internos."""
+    text = " ".join(chunks)
+    text = re.sub(r"\s+([.,;:!?])", r"\1", text)
+    text = re.sub(r"(?<=\w)\s+-(?=\w)", "-", text)
+    return sanitize_pgn_text(text)
+
+
 def has_pgn_comment(node: object) -> bool:
     """Verifica se um nó PGN já possui comentário (compatível com python-chess 1.x e 2.x)."""
     if hasattr(node, "comments"):
@@ -110,7 +118,7 @@ def align_transcript_to_games(
             node = anchors[index][1]
             grouped.setdefault(id(node), (node, []))[1].append(seg.text)
         for node, chunks in grouped.values():
-            append_pgn_comment(node, " ".join(chunks))
+            append_pgn_comment(node, join_transcript_chunks(chunks))
         return len(grouped)
 
     windows: list[tuple[float, float, object]] = []
@@ -160,7 +168,7 @@ def align_transcript_to_games(
 
     annotated_nodes = 0
     for nid, chunks in texts_by_node_id.items():
-        combined = sanitize_pgn_text(" ".join(chunks))
+        combined = join_transcript_chunks(chunks)
         if combined:
             append_pgn_comment(node_by_id[nid], combined)
             annotated_nodes += 1
@@ -183,6 +191,15 @@ def export_games_pgn(
         pgn_game = record.pgn_game
         pgn_game.headers["Event"] = event_name
         pgn_game.headers["Round"] = str(idx)
+        if record.review_of is not None:
+            pgn_game.headers["Video2PGNType"] = "possible_review"
+            pgn_game.headers["Video2PGNReviewOf"] = str(record.review_of)
+        else:
+            pgn_game.headers["Video2PGNType"] = "game_or_analysis"
+        if record.analysis_timestamps:
+            pgn_game.headers["Video2PGNAnalysisAt"] = ", ".join(
+                format_timestamp(ts) for ts in record.analysis_timestamps
+            )
         if not has_pgn_comment(pgn_game):
             orient = "Pretas embaixo" if record.flipped else "Brancas embaixo"
             append_pgn_comment(

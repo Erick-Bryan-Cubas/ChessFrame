@@ -92,15 +92,8 @@ class GameRecord:
     move_timeline: list[tuple[chess.pgn.GameNode, float]] = field(
         default_factory=list
     )
-
-
-def _pgn_tree_signature(node: chess.pgn.GameNode) -> tuple:
-    return tuple(
-        sorted(
-            (child.move.uci(), _pgn_tree_signature(child))
-            for child in node.variations
-        )
-    )
+    analysis_timestamps: list[float] = field(default_factory=list)
+    review_of: int | None = None
 
 
 def _merge_pgn_tree(
@@ -135,26 +128,62 @@ def _count_tree_moves(node: chess.pgn.GameNode) -> int:
     return sum(1 + _count_tree_moves(child) for child in node.variations)
 
 
+def _mainline_moves(game: GameRecord) -> list[chess.Move]:
+    return [node.move for node in game.pgn_game.mainline()]
+
+
+def _shared_prefix(left: GameRecord, right: GameRecord) -> int:
+    count = 0
+    for first, second in zip(_mainline_moves(left), _mainline_moves(right)):
+        if first != second:
+            break
+        count += 1
+    return count
+
+
+def mark_possible_reviews(games: list[GameRecord]) -> None:
+    """Marca possíveis replays longos e acelerados, sem descartá-los."""
+    for index, game in enumerate(games):
+        game.review_of = None
+        current_moves = _mainline_moves(game)
+        if len(current_moves) < 8 or len(game.move_timeline) < 2:
+            continue
+        current_times = sorted(ts for _, ts in game.move_timeline)
+        current_duration = current_times[-1] - current_times[0]
+        for original_index in range(index - 1, -1, -1):
+            original = games[original_index]
+            original_moves = _mainline_moves(original)
+            if (
+                original.review_of is not None
+                or original.flipped != game.flipped
+                or original.initial_fen != game.initial_fen
+                or len(original.move_timeline) < 2
+            ):
+                continue
+            shared = _shared_prefix(original, game)
+            if shared < 8 or shared < 0.8 * min(len(original_moves), len(current_moves)):
+                continue
+            original_times = sorted(ts for _, ts in original.move_timeline)
+            original_duration = original_times[-1] - original_times[0]
+            if original_duration > 0 and current_duration <= original_duration * 0.65:
+                game.review_of = original_index + 1
+                break
+
+
 def group_nearby_game_variations(
     games: list[GameRecord],
     max_gap_sec: float = 30.0,
 ) -> list[GameRecord]:
-    """Agrupa trechos próximos da mesma posição e ignora replays exatos."""
+    """Agrupa trechos próximos com uma sequência inicial compartilhada."""
     if max_gap_sec < 0:
         raise ValueError("max_gap_sec deve ser >= 0.")
 
-    seen_signatures: set[tuple[str, tuple]] = set()
     grouped_games: list[GameRecord] = []
     last_activity_sec: dict[int, float] = {}
 
     for game in games:
         if game.move_count <= 0:
             continue
-        signature = (game.initial_fen, _pgn_tree_signature(game.pgn_game))
-        if signature in seen_signatures:
-            continue
-        seen_signatures.add(signature)
-
         game_end_sec = max(
             [game.start_timestamp_sec]
             + [timestamp for _, timestamp in game.move_timeline]
@@ -164,6 +193,8 @@ def group_nearby_game_variations(
             target is not None
             and target.initial_fen == game.initial_fen
             and target.flipped == game.flipped
+            and not target.pgn_game.end().board().is_game_over()
+            and _shared_prefix(target, game) >= 4
             and 0
             <= game.start_timestamp_sec - last_activity_sec[id(target)]
             <= max_gap_sec
@@ -175,6 +206,7 @@ def group_nearby_game_variations(
                 (node_map[id(node)], timestamp)
                 for node, timestamp in game.move_timeline
             )
+            target.analysis_timestamps.extend(game.analysis_timestamps)
 
             known_nodes = {id(node) for node, _ in target.visited_nodes}
             target.visited_nodes.extend(
@@ -192,6 +224,7 @@ def group_nearby_game_variations(
         grouped_games.append(game)
         last_activity_sec[id(game)] = game_end_sec
 
+    mark_possible_reviews(grouped_games)
     return grouped_games
 
 
@@ -507,6 +540,8 @@ class MoveTracker:
                 ready, ts = self._accumulate_pending(("BACKTRACK", back_idx), timestamp_sec)
                 if ready:
                     game.current_node = game.visited_nodes[back_idx][0]
+                    game.analysis_timestamps.append(ts)
+                    game.move_timeline.append((game.current_node, ts))
                     return [
                         DetectedEvent(
                             kind="variation_backtrack",

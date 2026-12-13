@@ -45,6 +45,13 @@ node based on its timestamp; long gaps may therefore appear on the preceding
 move. `--max-comment-tail` can restrict those PGN comments, while the SRT keeps
 the complete recognized transcript. The SRT is also saved if no games are detected.
 
+The PGN marks a fast replay of a long matching opening as `possible_review` and
+links it to the earlier round with `Video2PGNReviewOf`. Backtracks are recorded
+in `Video2PGNAnalysisAt`; both are visual heuristics and may be incorrect. Similar
+openings alone cannot establish whether two sequences are the same game.
+Speech models receive a short general description of a chess lesson, without a
+term list or automatic word substitution. Recognition quality can vary by audio.
+
 ## Installation and usage
 
 ```bash

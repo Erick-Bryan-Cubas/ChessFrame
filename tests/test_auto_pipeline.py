@@ -147,7 +147,7 @@ def test_qwen_transcriber_uses_forced_alignment_and_absolute_timestamps(monkeypa
     assert isinstance(transcribe_kwargs, dict)
     assert transcribe_kwargs["language"] is None
     assert transcribe_kwargs["return_time_stamps"] is True
-    assert "context" not in transcribe_kwargs
+    assert transcribe_kwargs["context"] == transcriber.DEFAULT_SPEECH_CONTEXT
     assert segments == [TranscriptSegment(10.25, 10.8, "Tenho")]
 
 
@@ -266,7 +266,7 @@ def test_variation_backtrack_creates_pgn_variation(tmp_path: Path) -> None:
     assert "c5" in content and "( 1... e5" in content
 
 
-def test_group_nearby_variations_and_deduplicate_replays() -> None:
+def test_group_nearby_games_does_not_merge_short_matching_openings() -> None:
     def tracked_game(sans: list[str], start: float) -> MoveTracker:
         tracker = MoveTracker(debounce_frames=1, max_mismatches=1)
         tracker.step(_matrix_after([]), start, format_timestamp)
@@ -283,13 +283,13 @@ def test_group_nearby_variations_and_deduplicate_replays() -> None:
         [original, alternative, replay, distant_game]
     )
 
-    assert grouped == [original, distant_game]
+    assert grouped == [original, alternative, replay, distant_game]
     after_e5 = original.pgn_game.variation(chess.Move.from_uci("e2e4")).variation(
         chess.Move.from_uci("e7e5")
     )
-    assert {move.uci() for move in after_e5.variations} == {"g1f3", "b1c3"}
-    assert original.move_count == 4
-    assert len(original.move_timeline) == 7
+    assert {move.uci() for move in after_e5.variations} == {"g1f3"}
+    assert original.move_count == 3
+    assert len(original.move_timeline) == 3
 
 
 def test_extract_board_bbox_ignores_tiny_false_boards() -> None:

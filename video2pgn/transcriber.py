@@ -18,6 +18,13 @@ DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 DEFAULT_ASR_DEVICE = "cuda"
 DEFAULT_ASR_DTYPE = "float16"
 DEFAULT_FORCED_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
+DEFAULT_SPEECH_CONTEXT = "A chess lesson with commentary on games."
+
+
+def _speech_context(language: str | None) -> str:
+    if language and language.casefold().replace("_", "-").split("-")[0] == "pt":
+        return "Uma aula de xadrez com comentários sobre partidas."
+    return DEFAULT_SPEECH_CONTEXT
 
 _CUDA_DLL_DIRECTORY_HANDLES: dict[Path, object] = {}
 
@@ -455,6 +462,7 @@ def transcribe_video_audio(
                 transcriptions = model.transcribe(
                     audio=(audio_chunk, SAMPLE_RATE),
                     language=language_name,
+                    context=_speech_context(language),
                     return_time_stamps=True,
                 )
                 if transcriptions:
@@ -517,6 +525,7 @@ def transcribe_with_whisper(
         results, _ = model.transcribe(
             waveform, language=language_code, beam_size=5,
             word_timestamps=True, vad_filter=False,
+            initial_prompt=_speech_context(language),
         )
         completed_ms = 0
         try:

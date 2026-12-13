@@ -314,10 +314,12 @@ def process_video(
     )
 
     total_moves = sum(g.move_count for g in valid_games)
+    possible_reviews = sum(g.review_of is not None for g in valid_games)
     status = "Parcial salvo" if interrupted else "Concluído"
     print(
         f"{status}! PGN salvo em: {saved_path} "
-        f"({len(valid_games)} partida(s), {total_moves} lance(s), "
+        f"({len(valid_games) - possible_reviews} partida(s) ou análise(s), "
+        f"{possible_reviews} possível(is) revisão(ões), {total_moves} lance(s), "
         f"{len(transcript_segments)} trechos de comentário, "
         f"{yolo_calls} inferências YOLO em {sampled_frames} frames amostrados)."
     )
